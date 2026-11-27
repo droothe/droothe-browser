@@ -89,6 +89,7 @@ export default function ShieldsPopover({
         url,
       });
       setStatus(nextStatus);
+      onReload();
     } catch (reason) {
       onError(String(reason));
     }
