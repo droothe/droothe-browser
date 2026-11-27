@@ -17,3 +17,10 @@
 ##[id^="google_ads"]
 ##[class*="reklam"]
 ##[id*="reklam"]
+##[data-ad-client]
+##[data-ad-region]
+##[id^="div-gpt-ad"]
+##[class*="ad-slot"]
+youtube.com##+js(droothe-youtube-cleanup)
+youtube.com##ytd-enforcement-message-view-model
+youtube.com##yt-mealbar-promo-renderer
