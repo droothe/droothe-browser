@@ -1,8 +1,31 @@
-import { Check, Clipboard, FilePlus2, StickyNote, X } from "lucide-react";
+import { Check, Clipboard, Pencil, RotateCcw, StickyNote, Trash2, Type, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useMutation, useQuery } from "convex/react";
+import { api } from "../../convex/_generated/api";
+import { decryptData, encryptData } from "../lib/vaultCrypto";
+import { useVault } from "../lib/vaultContext";
 
-type ScratchpadSlot = 0 | 1 | 2;
-type ScratchpadNotes = [string, string, string];
+interface Stroke {
+  id: string;
+  points: { x: number; y: number }[];
+  color: string;
+  width: number;
+}
+
+interface TextNode {
+  id: string;
+  x: number;
+  y: number;
+  text: string;
+}
+
+interface ScratchpadScene {
+  strokes: Stroke[];
+  textNodes: TextNode[];
+  quickText: string;
+}
+
+type Tool = "text" | "draw";
 type SaveStatus = "saving" | "saved" | "error";
 
 type ScratchpadDrawerProps = {
@@ -12,15 +35,14 @@ type ScratchpadDrawerProps = {
   onError: (message: string) => void;
 };
 
-const STORAGE_KEY = "droothe_scratchpad_notes";
-const SLOT_LABELS = ["Not 1", "Not 2", "Kod / Komut"];
+const STORAGE_KEY = "droothe_scratchpad_scene";
+const EMPTY_SCENE: ScratchpadScene = { strokes: [], textNodes: [], quickText: "" };
+const COLORS = ["#ffffff", "#f87171", "#60a5fa", "#34d399"];
 
-function isScratchpadNotes(value: unknown): value is ScratchpadNotes {
-  return (
-    Array.isArray(value) &&
-    value.length === SLOT_LABELS.length &&
-    value.every((note): note is string => typeof note === "string")
-  );
+function isScene(value: unknown): value is ScratchpadScene {
+  if (!value || typeof value !== "object") return false;
+  const scene = value as Partial<ScratchpadScene>;
+  return Array.isArray(scene.strokes) && Array.isArray(scene.textNodes) && typeof scene.quickText === "string";
 }
 
 export default function ScratchpadDrawer({
@@ -29,172 +51,354 @@ export default function ScratchpadDrawer({
   onClose,
   onError,
 }: ScratchpadDrawerProps) {
-  const [notes, setNotes] = useState<ScratchpadNotes>(["", "", ""]);
-  const [activeSlot, setActiveSlot] = useState<ScratchpadSlot>(0);
+  const { session } = useVault();
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const frameRef = useRef<number | null>(null);
+  const drawingRef = useRef(false);
+  const currentStrokeRef = useRef<Stroke | null>(null);
+  const draggingTextRef = useRef<{ id: string; offsetX: number; offsetY: number } | null>(null);
+  const historyRef = useRef<ScratchpadScene[]>([]);
+  const [scene, setScene] = useState<ScratchpadScene>(EMPTY_SCENE);
+  const [tool, setTool] = useState<Tool>("text");
+  const [color, setColor] = useState(COLORS[0]);
+  const [width, setWidth] = useState(3);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("saved");
   const [copied, setCopied] = useState(false);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const updateScratchpad = useMutation(api.scratchpad.updateScratchpad);
+  const remote = useQuery(
+    api.scratchpad.getScratchpad,
+    session ? { username: session.username, authHash: session.authHash } : "skip",
+  );
 
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(STORAGE_KEY);
-      if (saved !== null) {
+      if (saved) {
         const parsed: unknown = JSON.parse(saved);
-        if (!isScratchpadNotes(parsed)) {
-          throw new Error("Saved scratchpad notes have an invalid format.");
-        }
-        setNotes(parsed);
+        if (isScene(parsed)) setScene(parsed);
       }
     } catch (reason) {
-      onError(`Could not load scratchpad notes: ${String(reason)}`);
+      onError(`Scratchpad yüklenemedi: ${String(reason)}`);
     }
-    textareaRef.current?.focus();
   }, [onError]);
 
   useEffect(() => {
-    setSaveStatus("saving");
-    const timer = window.setTimeout(() => {
-      try {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(notes));
-        setSaveStatus("saved");
-      } catch (reason) {
-        setSaveStatus("error");
-        onError(`Could not save scratchpad notes: ${String(reason)}`);
-      }
-    }, 350);
-    return () => window.clearTimeout(timer);
-  }, [notes, onError]);
+    if (!remote || !session || !remote.encryptedContent) return;
+    let cancelled = false;
+    void decryptData<ScratchpadScene>(remote.encryptedContent, remote.iv, session.encryptionKey)
+      .then((sceneValue) => {
+        if (!cancelled && isScene(sceneValue)) setScene(sceneValue);
+      })
+      .catch((reason) => onError(`Bulut scratchpad çözülemedi: ${String(reason)}`));
+    return () => {
+      cancelled = true;
+    };
+  }, [remote, session, onError]);
 
   useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1600);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(scene));
+    } catch (reason) {
+      onError(`Scratchpad kaydedilemedi: ${String(reason)}`);
+    }
 
-  function updateActiveNote(value: string) {
-    setNotes((current) => {
-      const next: ScratchpadNotes = [current[0], current[1], current[2]];
-      next[activeSlot] = value;
-      return next;
+    if (!session) {
+      setSaveStatus("saved");
+      return;
+    }
+
+    setSaveStatus("saving");
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const encrypted = await encryptData(scene, session.encryptionKey);
+          await updateScratchpad({
+            username: session.username,
+            authHash: session.authHash,
+            encryptedContent: encrypted.ciphertextBase64,
+            iv: encrypted.ivBase64,
+          });
+          setSaveStatus("saved");
+        } catch (reason) {
+          setSaveStatus("error");
+          onError(`Scratchpad buluta gönderilemedi: ${String(reason)}`);
+        }
+      })();
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [scene, session, updateScratchpad, onError]);
+
+  function redraw(nextScene = scene) {
+    if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+    frameRef.current = requestAnimationFrame(() => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      if (canvas.width !== Math.floor(rect.width * dpr) || canvas.height !== Math.floor(rect.height * dpr)) {
+        canvas.width = Math.floor(rect.width * dpr);
+        canvas.height = Math.floor(rect.height * dpr);
+      }
+      const context = canvas.getContext("2d");
+      if (!context) return;
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+      context.clearRect(0, 0, rect.width, rect.height);
+      context.lineCap = "round";
+      context.lineJoin = "round";
+      for (const stroke of nextScene.strokes) {
+        if (!stroke.points.length) continue;
+        context.beginPath();
+        context.strokeStyle = stroke.color;
+        context.lineWidth = stroke.width;
+        context.moveTo(stroke.points[0].x, stroke.points[0].y);
+        for (let index = 1; index < stroke.points.length; index += 1) {
+          context.lineTo(stroke.points[index].x, stroke.points[index].y);
+        }
+        context.stroke();
+      }
+      context.fillStyle = "#e7e7ea";
+      context.font = "14px Inter, system-ui, sans-serif";
+      for (const node of nextScene.textNodes) {
+        const lines = node.text.split("\n");
+        lines.forEach((line, index) => context.fillText(line, node.x, node.y + index * 18));
+      }
     });
+  }
+
+  useEffect(() => redraw(scene), [scene, open]);
+
+  function pointFromEvent(event: React.PointerEvent<HTMLCanvasElement>) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }
+
+  function pushHistory() {
+    historyRef.current = [...historyRef.current.slice(-19), scene];
+  }
+
+  function updateScene(updater: (current: ScratchpadScene) => ScratchpadScene) {
+    setScene((current) => updater(current));
+  }
+
+  function handlePointerDown(event: React.PointerEvent<HTMLCanvasElement>) {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const point = pointFromEvent(event);
+    if (tool === "text") {
+      const hit = [...scene.textNodes].reverse().find((node) => {
+        const lineCount = Math.max(1, node.text.split("\n").length);
+        return (
+          point.x >= node.x - 4 &&
+          point.x <= node.x + 280 &&
+          point.y >= node.y - 14 &&
+          point.y <= node.y + lineCount * 18
+        );
+      });
+      if (hit) {
+        pushHistory();
+        draggingTextRef.current = {
+          id: hit.id,
+          offsetX: point.x - hit.x,
+          offsetY: point.y - hit.y,
+        };
+        return;
+      }
+      const text = window.prompt("Metin veya yapıştırılan bağlantı:");
+      if (text?.trim()) {
+        pushHistory();
+        updateScene((current) => ({
+          ...current,
+          textNodes: [...current.textNodes, { id: crypto.randomUUID(), x: point.x, y: point.y, text: text.trim() }],
+        }));
+      }
+      return;
+    }
+    pushHistory();
+    drawingRef.current = true;
+    currentStrokeRef.current = {
+      id: crypto.randomUUID(),
+      points: [point],
+      color,
+      width,
+    };
+  }
+
+  function handlePointerMove(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (tool === "text" && draggingTextRef.current) {
+      const point = pointFromEvent(event);
+      const drag = draggingTextRef.current;
+      updateScene((current) => ({
+        ...current,
+        textNodes: current.textNodes.map((node) =>
+          node.id === drag.id
+            ? { ...node, x: point.x - drag.offsetX, y: point.y - drag.offsetY }
+            : node,
+        ),
+      }));
+      return;
+    }
+    if (!drawingRef.current || !currentStrokeRef.current) return;
+    const point = pointFromEvent(event);
+    currentStrokeRef.current.points.push(point);
+    redraw({
+      ...scene,
+      strokes: [...scene.strokes.filter((stroke) => stroke.id !== currentStrokeRef.current?.id), currentStrokeRef.current],
+    });
+  }
+
+  function handlePointerUp() {
+    if (draggingTextRef.current) {
+      draggingTextRef.current = null;
+      return;
+    }
+    if (!drawingRef.current || !currentStrokeRef.current) return;
+    drawingRef.current = false;
+    const stroke = currentStrokeRef.current;
+    currentStrokeRef.current = null;
+    updateScene((current) => ({ ...current, strokes: [...current.strokes, stroke] }));
+  }
+
+  async function pasteText() {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text) return;
+      pushHistory();
+      updateScene((current) => ({
+        ...current,
+        textNodes: [
+          ...current.textNodes,
+          { id: crypto.randomUUID(), x: 24, y: 24 + current.textNodes.length * 24, text },
+        ],
+      }));
+    } catch (reason) {
+      onError(`Pano okunamadı: ${String(reason)}`);
+    }
   }
 
   function addCurrentPage() {
     if (!currentPage) return;
-    const pageLink = `[${currentPage.title}](${currentPage.url})`;
-    updateActiveNote(notes[activeSlot] ? `${notes[activeSlot]}\n${pageLink}` : pageLink);
-    requestAnimationFrame(() => {
-      const textarea = textareaRef.current;
-      if (!textarea) return;
-      textarea.focus();
-      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
-    });
+    pushHistory();
+    updateScene((current) => ({
+      ...current,
+      textNodes: [
+        ...current.textNodes,
+        { id: crypto.randomUUID(), x: 24, y: 24 + current.textNodes.length * 24, text: `[${currentPage.title}](${currentPage.url})` },
+      ],
+    }));
+  }
+
+  function undo() {
+    const previous = historyRef.current.pop();
+    if (previous) setScene(previous);
+  }
+
+  function editTextAt(event: React.MouseEvent<HTMLCanvasElement>) {
+    if (tool !== "text") return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    const hit = [...scene.textNodes].reverse().find((node) =>
+      x >= node.x - 4 &&
+      x <= node.x + 280 &&
+      y >= node.y - 14 &&
+      y <= node.y + Math.max(1, node.text.split("\n").length) * 18,
+    );
+    if (!hit) return;
+    const text = window.prompt("Metni düzenle:", hit.text);
+    if (text === null) return;
+    pushHistory();
+    updateScene((current) => ({
+      ...current,
+      textNodes: current.textNodes.map((node) =>
+        node.id === hit.id ? { ...node, text: text.trim() } : node,
+      ),
+    }));
+  }
+
+  function clearCanvas() {
+    pushHistory();
+    setScene((current) => ({ ...current, strokes: [], textNodes: [] }));
   }
 
   async function copyAll() {
-    const content = notes
-      .map((note, index) => `## ${SLOT_LABELS[index]}\n${note}`)
-      .join("\n\n");
     try {
-      await navigator.clipboard.writeText(content);
+      await navigator.clipboard.writeText(
+        [scene.quickText, ...scene.textNodes.map((node) => node.text)].filter(Boolean).join("\n"),
+      );
       setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
     } catch (reason) {
-      onError(`Could not copy scratchpad notes: ${String(reason)}`);
+      onError(`Kopyalanamadı: ${String(reason)}`);
     }
   }
 
   return (
     <aside
-      aria-label="Hızlı Notlar"
+      aria-label="Hibrit Scratchpad"
       className={`absolute bottom-0 right-0 top-[84px] z-30 flex w-[360px] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl ${
         open ? "scratchpad-drawer--enter" : "scratchpad-drawer--exit"
       }`}
     >
-      <header className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+      <header className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2">
         <div className="flex items-center gap-2">
           <StickyNote size={16} className="text-[var(--accent-primary)]" />
-          <h2 className="text-sm font-semibold text-[var(--text-primary)]">Hızlı Notlar</h2>
-          <kbd className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-            "
-          </kbd>
+          <h2 className="text-sm font-semibold">Scratchpad</h2>
+          <kbd className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">"</kbd>
         </div>
-        <button
-          type="button"
-          aria-label="Close scratchpad"
-          title="Close"
-          onClick={onClose}
-          className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
+        <button type="button" aria-label="Close scratchpad" onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">
           <X size={16} />
         </button>
       </header>
 
-      <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2">
-        <button
-          type="button"
-          disabled={!currentPage}
-          onClick={addCurrentPage}
-          className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-2 py-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)]/50 hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <FilePlus2 size={14} className="shrink-0" />
-          <span className="truncate">+ Geçerli Sayfayı Ekle</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => void copyAll()}
-          className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-2 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          {copied ? <Check size={14} className="text-emerald-400" /> : <Clipboard size={14} />}
-          {copied ? "Kopyalandı" : "Copy All"}
-        </button>
+      <div className="flex items-center gap-1 border-b border-[var(--border-subtle)] px-2 py-2">
+        <button type="button" onClick={() => setTool("text")} className={`flex h-8 items-center gap-1 rounded-md px-2 text-xs ${tool === "text" ? "bg-[var(--accent-primary)] text-white" : "hover:bg-[var(--bg-hover)]"}`}><Type size={14} />Metin</button>
+        <button type="button" onClick={() => setTool("draw")} className={`flex h-8 items-center gap-1 rounded-md px-2 text-xs ${tool === "draw" ? "bg-[var(--accent-primary)] text-white" : "hover:bg-[var(--bg-hover)]"}`}><Pencil size={14} />Kalem</button>
+        <button type="button" onClick={pasteText} className="ml-auto flex h-8 items-center gap-1 rounded-md px-2 text-xs hover:bg-[var(--bg-hover)]"><Clipboard size={14} />Yapıştır</button>
       </div>
 
-      <div className="flex gap-1 border-b border-[var(--border-subtle)] px-3 pt-2">
-        {SLOT_LABELS.map((label, index) => {
-          const slot = index as ScratchpadSlot;
-          const active = activeSlot === slot;
-          return (
-            <button
-              key={label}
-              type="button"
-              aria-pressed={active}
-              onClick={() => setActiveSlot(slot)}
-              className={`rounded-t-lg border-b-2 px-3 py-2 text-xs transition-colors ${
-                active
-                  ? "border-[var(--accent-primary)] text-[var(--text-primary)]"
-                  : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
-              }`}
-            >
-              {label}
-            </button>
-          );
-        })}
+      {tool === "draw" && (
+        <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2">
+          {COLORS.map((item) => (
+            <button key={item} type="button" aria-label={`Renk ${item}`} onClick={() => setColor(item)} className={`h-5 w-5 rounded-full border ${color === item ? "border-white ring-2 ring-[var(--accent-primary)]" : "border-white/20"}`} style={{ background: item }} />
+          ))}
+          <button type="button" onClick={() => setWidth(width === 3 ? 8 : 3)} className="ml-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px]">{width === 3 ? "İnce" : "Kalın"}</button>
+          <button type="button" title="Geri al" onClick={undo} className="ml-auto flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"><RotateCcw size={14} /></button>
+          <button type="button" title="Temizle" onClick={clearCanvas} className="flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"><Trash2 size={14} /></button>
+        </div>
+      )}
+
+      <div className="relative min-h-[240px] flex-1">
+        <canvas
+          ref={canvasRef}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onDoubleClick={editTextAt}
+          className={`h-full w-full touch-none ${tool === "draw" ? "cursor-crosshair" : "cursor-text"}`}
+        />
+        {scene.strokes.length === 0 && scene.textNodes.length === 0 && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-[var(--text-muted)]">
+            {tool === "text" ? "Herhangi bir yere tıkla ve yaz" : "Kalemle çizime başla"}
+          </div>
+        )}
       </div>
 
       <textarea
-        ref={textareaRef}
-        value={notes[activeSlot]}
-        onChange={(event) => updateActiveNote(event.target.value)}
+        value={scene.quickText}
+        onChange={(event) => setScene((current) => ({ ...current, quickText: event.target.value }))}
         onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            onClose();
-          }
+          if (event.key === "Escape") onClose();
         }}
-        aria-label={SLOT_LABELS[activeSlot]}
-        placeholder="Hızlıca not al..."
-        className="min-h-0 flex-1 resize-none bg-transparent px-4 py-3 font-mono text-sm leading-6 text-[var(--text-primary)] outline-none placeholder:font-sans placeholder:text-[var(--text-muted)]"
+        placeholder="Hızlı yapıştırma..."
+        className="h-20 shrink-0 resize-none border-t border-[var(--border-subtle)] bg-transparent px-3 py-2 text-sm outline-none"
       />
 
-      <footer className="flex items-center justify-between border-t border-[var(--border-subtle)] px-4 py-2.5 text-[11px] text-[var(--text-muted)]">
-        <span>
-          {saveStatus === "saving"
-            ? "Kaydediliyor..."
-            : saveStatus === "error"
-              ? "Kaydedilemedi"
-              : "Kaydedildi"}
-        </span>
-        <span>{notes[activeSlot].length} karakter</span>
+      <footer className="flex items-center justify-between border-t border-[var(--border-subtle)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
+        <button type="button" onClick={addCurrentPage} disabled={!currentPage} className="hover:text-[var(--text-primary)] disabled:opacity-40">+ Sayfayı ekle</button>
+        <button type="button" onClick={() => void copyAll()} className="flex items-center gap-1 hover:text-[var(--text-primary)]">
+          {copied ? <Check size={12} /> : <Clipboard size={12} />}{copied ? "Kopyalandı" : "Kopyala"}
+        </button>
+        <span>{saveStatus === "saving" ? "Kaydediliyor..." : saveStatus === "error" ? "Hata" : "Kaydedildi"}</span>
       </footer>
     </aside>
   );
