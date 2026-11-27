@@ -1,9 +1,9 @@
 mod shields;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use tauri::{
-    webview::{PageLoadEvent, WebviewBuilder},
+    webview::{Color, DownloadEvent, PageLoadEvent, WebviewBuilder},
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize, State, WebviewUrl,
     Window, WindowEvent,
 };
@@ -14,6 +14,19 @@ const SCRATCHPAD_WIDTH: f64 = 360.0;
 const GEMINI_PANEL_WIDTH: f64 = 360.0;
 const GEMINI_URL: &str = "https://gemini.google.com";
 const GEMINI_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SerializableCookie {
+    name: String,
+    value: String,
+    domain: String,
+    path: String,
+    secure: bool,
+    http_only: bool,
+    same_site: String,
+    expires: Option<i64>,
+}
 
 #[derive(Default)]
 struct BrowserState {
@@ -56,6 +69,12 @@ fn parse_web_url(value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+fn ddm_download_link(url: &Url) -> String {
+    let encoded_url =
+        url::form_urlencoded::byte_serialize(url.as_str().as_bytes()).collect::<String>();
+    format!("ddm://download?url={encoded_url}")
+}
+
 fn is_new_tab_url(value: &str) -> bool {
     value.trim().is_empty()
         || value
@@ -65,18 +84,12 @@ fn is_new_tab_url(value: &str) -> bool {
 }
 
 fn logical_window_dimensions(window: &Window) -> Result<(f64, f64), String> {
-    let scale_factor = match window.scale_factor() {
-        Ok(scale_factor) => scale_factor,
-        Err(error) => {
-            return Err(format!("Pencere ölçeği okunamadı: {error}"));
-        }
-    };
-    let physical_size = match window.inner_size() {
-        Ok(size) => size,
-        Err(error) => {
-            return Err(format!("Pencere boyutu okunamadı: {error}"));
-        }
-    };
+    let scale_factor = window
+        .scale_factor()
+        .map_err(|error| format!("Pencere ölçeği okunamadı: {error}"))?;
+    let physical_size = window
+        .inner_size()
+        .map_err(|error| format!("Pencere boyutu okunamadı: {error}"))?;
     let width = f64::from(physical_size.width) / scale_factor;
     let height = f64::from(physical_size.height) / scale_factor;
     Ok((width, height))
@@ -100,34 +113,18 @@ fn active_webview_layout(state: &BrowserState) -> (Option<String>, bool, bool, b
         .active_tab
         .lock()
         .map(|tab| tab.clone())
-        .unwrap_or_else(|error| {
-            eprintln!("Sekme durumu okunamadı: {error}");
-            None
-        });
+        .unwrap_or(None);
     let internal_tab = state
         .internal_tab
         .lock()
         .map(|tab| tab.clone())
-        .unwrap_or_else(|error| {
-            eprintln!("Dahili sekme durumu okunamadı: {error}");
-            None
-        });
-    let gemini_open = state
-        .gemini_open
-        .lock()
-        .map(|open| *open)
-        .unwrap_or_else(|error| {
-            eprintln!("Gemini panel state could not be read: {error}");
-            false
-        });
+        .unwrap_or(None);
+    let gemini_open = state.gemini_open.lock().map(|open| *open).unwrap_or(false);
     let scratchpad_open = state
         .scratchpad_open
         .lock()
         .map(|open| *open)
-        .unwrap_or_else(|error| {
-            eprintln!("Scratchpad durumu okunamadı: {error}");
-            false
-        });
+        .unwrap_or(false);
     let is_internal = active_tab.is_some() && active_tab == internal_tab;
     (active_tab, is_internal, scratchpad_open, gemini_open)
 }
@@ -169,6 +166,29 @@ fn shell_webview_height(state: &BrowserState, window: &Window) -> Result<f64, St
     })
 }
 
+fn sync_main_webview_geometry(
+    app: &AppHandle,
+    is_internal: bool,
+    scratchpad_open: bool,
+    window_width: f64,
+    window_height: f64,
+) -> Result<(), String> {
+    let Some(main_webview) = app.get_webview("main") else {
+        return Ok(());
+    };
+    let main_height = if is_internal || scratchpad_open {
+        window_height
+    } else {
+        TOOLBAR_HEIGHT
+    };
+
+    main_webview
+        .set_position(LogicalPosition::new(0.0, 0.0))
+        .and_then(|_| main_webview.set_size(LogicalSize::new(window_width, main_height)))
+        .and_then(|_| main_webview.show())
+        .map_err(|error| format!("Ana arayüz bounds güncellenemedi: {error}"))
+}
+
 fn update_gemini_webview_bounds(
     app: &AppHandle,
     open: bool,
@@ -179,9 +199,7 @@ fn update_gemini_webview_bounds(
         return;
     };
     if !open {
-        if let Err(error) = webview.hide() {
-            eprintln!("Gemini panel could not be hidden: {error}");
-        }
+        let _ = webview.hide();
         return;
     }
 
@@ -194,6 +212,90 @@ fn update_gemini_webview_bounds(
     {
         eprintln!("Gemini panel bounds could not be updated: {error}");
     }
+}
+
+fn raise_webview(app: &AppHandle, label: &str) -> Result<(), String> {
+    if let Some(webview) = app.get_webview(label) {
+        webview
+            .show()
+            .map_err(|error| format!("{label} WebView gösterilemedi: {error}"))?;
+        if label == "gemini-sidebar" {
+            let _ = webview.set_focus();
+        }
+    }
+    Ok(())
+}
+
+fn raise_active_webview(app: &AppHandle, state: &BrowserState) -> Result<(), String> {
+    let active_tab = state
+        .active_tab
+        .lock()
+        .map_err(|_| "Sekme durumu kullanılamıyor.".to_string())?
+        .clone();
+    let internal_tab = state
+        .internal_tab
+        .lock()
+        .map_err(|_| "Dahili sekme durumu kullanılamıyor.".to_string())?
+        .clone();
+    let Some(active_tab) = active_tab else {
+        return Ok(());
+    };
+    let label = if internal_tab.as_deref() == Some(active_tab.as_str()) {
+        "main".to_string()
+    } else {
+        tab_label(&active_tab)?
+    };
+    raise_webview(app, &label)
+}
+
+fn raise_gemini_webview(
+    app: &AppHandle,
+    state: &BrowserState,
+    window: &Window,
+) -> Result<(), String> {
+    let open = *state
+        .gemini_open
+        .lock()
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())?;
+    if open {
+        let (window_width, window_height) = logical_window_dimensions(window)?;
+        update_gemini_webview_bounds(app, true, window_width, window_height);
+        raise_webview(app, "gemini-sidebar")?;
+    }
+    Ok(())
+}
+
+fn update_active_tab_webview_bounds(
+    app: &AppHandle,
+    state: &BrowserState,
+    window: &Window,
+) -> Result<(), String> {
+    let (active_tab, is_internal, scratchpad_open, _) = active_webview_layout(state);
+    let (window_width, window_height) = logical_window_dimensions(window)?;
+    sync_main_webview_geometry(
+        app,
+        is_internal,
+        scratchpad_open,
+        window_width,
+        window_height,
+    )?;
+
+    let Some(active_tab) = active_tab else {
+        return Ok(());
+    };
+    if is_internal {
+        return Ok(());
+    }
+
+    let label = tab_label(&active_tab)?;
+    let Some(webview) = app.get_webview(&label) else {
+        return Ok(());
+    };
+    let (x, width, height) = child_webview_dimensions(state, window)?;
+    webview
+        .set_position(LogicalPosition::new(x, TOOLBAR_HEIGHT))
+        .and_then(|_| webview.set_size(LogicalSize::new(width, height)))
+        .map_err(|error| format!("Etkin sekme boyutu eşitlenemedi: {error}"))
 }
 
 fn create_tab_webview(
@@ -209,6 +311,7 @@ fn create_tab_webview(
     let load_tab_id = tab_id.to_string();
     let title_app_handle = app.clone();
     let title_tab_id = tab_id.to_string();
+    let download_app_handle = app.clone();
     let shields_app_handle = app.clone();
     let navigation_tab_id = tab_id.to_string();
     let shortcut_script = r#"(() => {
@@ -246,6 +349,40 @@ fn create_tab_webview(
             WebviewBuilder::new(label, WebviewUrl::External(url))
                 .initialization_script(&shortcut_script)
                 .initialization_script(&shields_initialization_script(tab_id))
+                .on_download(move |_, event| match event {
+                    DownloadEvent::Requested { url, .. } => {
+                        if !matches!(url.scheme(), "http" | "https") {
+                            return true;
+                        }
+
+                        let manager_path = match download_app_handle.path().resource_dir() {
+                            Ok(resource_dir) => resource_dir.join("ddm-manager.exe"),
+                            Err(error) => {
+                                eprintln!("DDM resource directory could not be resolved: {error}");
+                                return true;
+                            }
+                        };
+                        if !manager_path.is_file() {
+                            return true;
+                        }
+
+                        let deep_link = ddm_download_link(&url);
+                        match std::process::Command::new(manager_path)
+                            .arg(deep_link)
+                            .spawn()
+                        {
+                            Ok(_) => false,
+                            Err(error) => {
+                                eprintln!(
+                                    "DDM could not be launched; using the browser download: {error}"
+                                );
+                                true
+                            }
+                        }
+                    }
+                    DownloadEvent::Finished { .. } => true,
+                    _ => true,
+                })
                 .on_navigation(move |url| {
                     let shields_state = shields_app_handle.state::<shields::ShieldsState>();
                     match shields::check_request(
@@ -274,23 +411,17 @@ fn create_tab_webview(
                     }
                 })
                 .on_document_title_changed(move |_, title| {
-                    if let Err(error) = title_app_handle.emit(
+                    let _ = title_app_handle.emit(
                         "tab-title-updated",
                         TabTitleUpdated {
                             tab_id: title_tab_id.clone(),
                             title,
                         },
-                    ) {
-                        eprintln!("Sekme başlığı gönderilemedi: {error}");
-                    }
+                    );
                 })
                 .on_page_load(move |_, payload| {
                     let loading = matches!(payload.event(), PageLoadEvent::Started);
-                    if let Err(error) =
-                        app_handle.emit("tab-load-state", format!("{load_tab_id}|{loading}"))
-                    {
-                        eprintln!("Sekme yükleme durumu gönderilemedi: {error}");
-                    }
+                    let _ = app_handle.emit("tab-load-state", format!("{load_tab_id}|{loading}"));
                 }),
             LogicalPosition::new(x, TOOLBAR_HEIGHT),
             LogicalSize::new(width, height),
@@ -307,6 +438,84 @@ fn shields_initialization_script(tab_id: &str) -> String {
   const nativeInvoke = (command, args) => invoke(command, args);
   const isHttpUrl = (value) => /^https?:\/\//i.test(String(value));
   const resolveUrl = (value) => new URL(String(value), window.location.href).href;
+
+  const installYouTubeAdFallback = async () => {
+    const host = window.location.hostname.toLowerCase();
+    if (host !== "youtube.com" && !host.endsWith(".youtube.com")) return;
+
+    const status = await nativeInvoke("get_shields_status", {
+      tabId,
+      url: window.location.href
+    });
+    if (!status.enabled || !status.siteEnabled) return;
+
+    const cleanPlayerAds = (value) => {
+      if (!value || typeof value !== "object") return value;
+      delete value.adPlacements;
+      delete value.playerAds;
+      delete value.adSlots;
+      for (const key of Object.keys(value)) cleanPlayerAds(value[key]);
+      return value;
+    };
+    const nativeParse = JSON.parse;
+    JSON.parse = function(text, reviver) {
+      return cleanPlayerAds(nativeParse.call(this, text, reviver));
+    };
+    if (typeof Response !== "undefined") {
+      const nativeJson = Response.prototype.json;
+      Response.prototype.json = function() {
+        return nativeJson.call(this).then(cleanPlayerAds);
+      };
+    }
+
+    let pausedByShields = false;
+    let originalPlaybackRate = 1;
+    let originalMuted = false;
+    const skipAds = () => {
+      const player = document.getElementById("movie_player");
+      const video = document.querySelector("video.html5-main-video");
+      if (!player || !video) return;
+
+      if (player.classList.contains("ad-showing")) {
+        if (!pausedByShields) {
+          originalPlaybackRate = Number.isFinite(video.playbackRate) ? video.playbackRate : 1;
+          originalMuted = video.muted;
+          pausedByShields = true;
+        }
+        video.muted = true;
+        video.playbackRate = 16;
+        const skipButton = document.querySelector(
+          ".ytp-skip-ad-button, .ytp-ad-skip-button, button.ytp-ad-skip-button-modern"
+        );
+        if (skipButton instanceof HTMLElement) skipButton.click();
+        void video.play().catch(() => {});
+      } else {
+        if (pausedByShields) {
+          video.muted = originalMuted;
+          video.playbackRate = originalPlaybackRate || 1;
+          pausedByShields = false;
+        }
+      }
+    };
+
+    let observer = null;
+    const start = () => {
+      if (observer) observer.disconnect();
+      observer = new MutationObserver(skipAds);
+      observer.observe(document.documentElement || document, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class"]
+      });
+      window.setInterval(skipAds, 250);
+    };
+    if (document.documentElement) start();
+    else document.addEventListener("DOMContentLoaded", start, { once: true });
+  };
+  void installYouTubeAdFallback().catch((error) => {
+    console.error("Droothe Shields YouTube fallback failed:", error);
+  });
 
   const checkRequest = (url, requestType, method) => {
     const absoluteUrl = resolveUrl(url);
@@ -401,9 +610,31 @@ fn shields_initialization_script(tab_id: &str) -> String {
   };
 
   const commonSelectors = [
-    '[id^="google_ads"]', ".adsbygoogle", "[data-ad-slot]", ".ad-banner",
-    ".advertisement", '[aria-label="Advertisement"]', '[class*="reklam"]',
-    '[id*="reklam"]'
+    "ins.adsbygoogle",
+    "iframe[src*=\"doubleclick\"]",
+    "iframe[src*=\"googlesyndication\"]",
+    "iframe[id*=\"google_ads\"]",
+    "[data-ad-slot]",
+    "[data-google-query-id]",
+    "[data-ad-client]",
+    "[data-ad-region]",
+    "[id^=\"google_ads\"]",
+    "[id^=\"div-gpt-ad\"]",
+    ".adsbygoogle",
+    ".ad-banner",
+    ".advertisement",
+    "[aria-label=\"Advertisement\"]",
+    "[class*=\"reklam\"]",
+    "[id*=\"reklam\"]",
+    "[class*=\"ad-\"]",
+    "[class*=\"ads-\"]",
+    "[id*=\"ad-\"]",
+    "[class*=\"banner-ad\"]",
+    ".ytp-ad-overlay-container",
+    ".ytp-ad-text",
+    ".ytp-ad-module",
+    "ytd-enforcement-message-view-model",
+    "yt-mealbar-promo-renderer"
   ];
   const installCosmetics = async () => {
     try {
@@ -412,7 +643,7 @@ fn shields_initialization_script(tab_id: &str) -> String {
         url: window.location.href
       });
       if (!status.enabled || !status.siteEnabled) return;
-      const payload = await nativeInvoke("get_cosmetic_resources", {
+      const payload = await nativeInvoke("get_cosmetic_filters", {
         url: window.location.href
       });
       const selectors = Array.from(new Set([
@@ -420,8 +651,61 @@ fn shields_initialization_script(tab_id: &str) -> String {
         ...payload.styleSelectors,
         ...commonSelectors
       ]));
-      let injectedScript = false;
-      const applyStyle = () => {
+      const cosmeticRecordedElements = new WeakSet();
+      let observer = null;
+      let debounceTimer = 0;
+      let rafId = 0;
+
+      const hasRealContent = (element) => {
+        if (!(element instanceof HTMLElement)) return false;
+        if (element.dataset.drootheShieldAd === "1") return false;
+        if (element.textContent && element.textContent.trim().length > 0) return true;
+        return Boolean(element.querySelector("img, picture, video, canvas, svg, main, article"));
+      };
+
+      const collapseAdSlot = (element) => {
+        if (!(element instanceof HTMLElement) && !(element instanceof SVGElement)) return;
+        if (!cosmeticRecordedElements.has(element)) {
+          cosmeticRecordedElements.add(element);
+          void nativeInvoke("record_blocked_request", { tabId, count: 1 }).catch(() => {});
+        }
+        element.dataset.drootheShieldAd = "1";
+        element.style.setProperty("display", "none", "important");
+        element.style.setProperty("visibility", "hidden", "important");
+        element.style.setProperty("height", "0", "important");
+        element.style.setProperty("min-height", "0", "important");
+        element.style.setProperty("max-height", "0", "important");
+        element.style.setProperty("margin", "0", "important");
+        element.style.setProperty("padding", "0", "important");
+        element.style.setProperty("border", "none", "important");
+        element.style.setProperty("overflow", "hidden", "important");
+        element.setAttribute("aria-hidden", "true");
+
+        let parent = element.parentElement;
+        for (let depth = 0; parent && depth < 5; depth += 1) {
+          const marker = [
+            parent.id,
+            parent.getAttribute("class") || "",
+            parent.getAttribute("data-ad-slot") || "",
+            parent.getAttribute("data-ad-region") || ""
+          ].join(" ").toLowerCase();
+          const wrapperLooksAd = /(?:^|[-_])(ad|ads|advert|sponsor|reklam)(?:[-_]|\b)/.test(marker) ||
+            /adsbygoogle|google_ads|data-ad-slot|ad-slot|banner-ad|reklam/.test(marker);
+          if (wrapperLooksAd) {
+            const meaningfulChildren = Array.from(parent.children).filter((child) =>
+              child instanceof HTMLElement && child.dataset.drootheShieldAd !== "1"
+            );
+            if (meaningfulChildren.length === 0 ||
+              meaningfulChildren.every((child) => !hasRealContent(child))) {
+              collapseAdSlot(parent);
+            }
+            break;
+          }
+          parent = parent.parentElement;
+        }
+      };
+
+      const applyCosmetics = () => {
         const root = document.head || document.documentElement;
         if (!root) return;
         let style = document.getElementById("droothe-shields-cosmetic");
@@ -431,30 +715,90 @@ fn shields_initialization_script(tab_id: &str) -> String {
           root.appendChild(style);
         }
         const css = selectors.map((selector) =>
-          `${selector}{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;margin:0!important;padding:0!important}`
+          `${selector}{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;max-height:0!important;margin:0!important;padding:0!important;border:none!important;overflow:hidden!important}`
         ).join("\n");
         if (style.textContent !== css) style.textContent = css;
-        if (payload.injectedScript && !injectedScript) {
-          const script = document.createElement("script");
-          script.textContent = payload.injectedScript;
-          root.appendChild(script);
-          injectedScript = true;
+
+        for (const selector of selectors) {
+          let elements;
+          try {
+            elements = document.querySelectorAll(selector);
+          } catch {
+            continue;
+          }
+          elements.forEach(collapseAdSlot);
         }
-        document.querySelectorAll(commonSelectors.join(",")).forEach((element) => {
-          if (!element.children.length && !element.textContent.trim()) {
-            element.style.setProperty("display", "none", "important");
-            element.style.setProperty("height", "0", "important");
+
+        document.querySelectorAll(
+          "iframe[src*=\"doubleclick\"],iframe[src*=\"googlesyndication\"],iframe[id*=\"google_ads\"],ins.adsbygoogle"
+        ).forEach(collapseAdSlot);
+
+        document.querySelectorAll("iframe").forEach((iframe) => {
+          const src = String(iframe.getAttribute("src") || "").trim();
+          if (!src || iframe.dataset.drootheShieldBlocked === "1") {
+            collapseAdSlot(iframe);
           }
         });
+
+        const wrapperSelectors = [
+          "[class*=\"ad-\"]",
+          "[class*=\"ads-\"]",
+          "[class*=\"reklam\"]",
+          "[id*=\"ad-\"]",
+          "[class*=\"banner-ad\"]"
+        ].join(",");
+        document.querySelectorAll(wrapperSelectors).forEach((wrapper) => {
+          if (!wrapper.dataset.drootheShieldAd &&
+            !Array.from(wrapper.children).some((child) =>
+              child instanceof HTMLElement &&
+              child.dataset.drootheShieldAd !== "1" &&
+              hasRealContent(child)
+            )) {
+            collapseAdSlot(wrapper);
+          }
+        });
+
+        document.querySelectorAll(
+          "img[src],iframe[src],video[src],audio[src],source[src],link[href]"
+        ).forEach((element) => {
+          if (element.__drootheShieldResourceChecked) return;
+          element.__drootheShieldResourceChecked = true;
+          const url = element.src || element.href;
+          if (!url || !isHttpUrl(url)) return;
+          const type = element.tagName === "LINK" ? "image" : element.tagName.toLowerCase();
+          void checkRequest(url, type, "GET").then((blocked) => {
+            if (blocked) {
+              element.dataset.drootheShieldBlocked = "1";
+              collapseAdSlot(element);
+            }
+          }).catch(() => {});
+        });
+
+        if (payload.injectedScript && !document.getElementById("droothe-shields-scriptlet")) {
+          const script = document.createElement("script");
+          script.id = "droothe-shields-scriptlet";
+          script.textContent = payload.injectedScript;
+          root.appendChild(script);
+        }
       };
-      applyStyle();
-      let timer;
-      const observer = new MutationObserver(() => {
-        clearTimeout(timer);
-        timer = setTimeout(applyStyle, 120);
-      });
+
+      const scheduleCosmetics = () => {
+        clearTimeout(debounceTimer);
+        debounceTimer = window.setTimeout(() => {
+          if (rafId) cancelAnimationFrame(rafId);
+          rafId = requestAnimationFrame(applyCosmetics);
+        }, 80);
+      };
+
+      applyCosmetics();
+      observer = new MutationObserver(scheduleCosmetics);
       if (document.documentElement) {
-        observer.observe(document.documentElement, { childList: true, subtree: true });
+        observer.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["src", "href", "class", "id", "style"]
+        });
       }
     } catch (error) {
       console.error("Droothe Shields cosmetic filtering failed:", error);
@@ -472,15 +816,13 @@ fn record_shields_block(
     count: u32,
 ) -> Result<u32, String> {
     let blocked_count = shields::record_blocked(state, tab_id, count)?;
-    if let Err(error) = app.emit(
+    let _ = app.emit(
         "shields-status-updated",
         ShieldsStatusUpdated {
             tab_id: tab_id.to_string(),
             blocked_count,
         },
-    ) {
-        eprintln!("Shields status event could not be sent: {error}");
-    }
+    );
     Ok(blocked_count)
 }
 
@@ -489,6 +831,78 @@ fn record_shields_block(
 struct ShieldsStatusUpdated {
     tab_id: String,
     blocked_count: u32,
+}
+
+#[tauri::command]
+fn export_all_cookies(app: AppHandle) -> Result<Vec<SerializableCookie>, String> {
+    let mut cookies = Vec::new();
+    for webview in app.webviews().into_values() {
+        let webview_cookies = webview
+            .cookies()
+            .map_err(|error| format!("Çerezler okunamadı: {error}"))?;
+        for cookie in webview_cookies {
+            let same_site = match cookie.same_site() {
+                Some(cookie::SameSite::Strict) => "Strict",
+                Some(cookie::SameSite::Lax) => "Lax",
+                Some(cookie::SameSite::None) => "None",
+                None => "None",
+            };
+            cookies.push(SerializableCookie {
+                name: cookie.name().to_string(),
+                value: cookie.value().to_string(),
+                domain: cookie.domain().unwrap_or_default().to_string(),
+                path: cookie.path().unwrap_or("/").to_string(),
+                secure: cookie.secure().unwrap_or(false),
+                http_only: cookie.http_only().unwrap_or(false),
+                same_site: same_site.to_string(),
+                expires: cookie.expires_datetime().map(|value| value.unix_timestamp()),
+            });
+        }
+    }
+
+    cookies.sort_by(|left, right| {
+        (&left.domain, &left.path, &left.name).cmp(&(&right.domain, &right.path, &right.name))
+    });
+    cookies.dedup_by(|left, right| {
+        left.name == right.name
+            && left.value == right.value
+            && left.domain == right.domain
+            && left.path == right.path
+    });
+    Ok(cookies)
+}
+
+#[tauri::command]
+fn import_all_cookies(app: AppHandle, cookies: Vec<SerializableCookie>) -> Result<(), String> {
+    let webviews = app.webviews();
+    if webviews.is_empty() {
+        return Err("Aktif WebView bulunamadı.".into());
+    }
+
+    for webview in webviews.into_values() {
+        for item in &cookies {
+            let same_site = match item.same_site.as_str() {
+                "Strict" => cookie::SameSite::Strict,
+                "Lax" => cookie::SameSite::Lax,
+                _ => cookie::SameSite::None,
+            };
+            let mut builder = cookie::CookieBuilder::new(item.name.clone(), item.value.clone())
+                .domain(item.domain.clone())
+                .path(item.path.clone())
+                .secure(item.secure)
+                .http_only(item.http_only)
+                .same_site(same_site);
+            if let Some(expires) = item.expires {
+                if let Ok(datetime) = cookie::time::OffsetDateTime::from_unix_timestamp(expires) {
+                    builder = builder.expires(cookie::Expiration::DateTime(datetime));
+                }
+            }
+            webview
+                .set_cookie(builder.build())
+                .map_err(|error| format!("Çerez içe aktarılamadı: {error}"))?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -517,6 +931,26 @@ fn get_cosmetic_resources(
     url: String,
 ) -> Result<shields::CosmeticPayload, String> {
     shields::cosmetic_resources(&state, &url)
+}
+
+#[tauri::command]
+fn get_cosmetic_filters(
+    state: State<'_, shields::ShieldsState>,
+    url: String,
+) -> Result<shields::CosmeticPayload, String> {
+    shields::cosmetic_resources(&state, &url)
+}
+
+#[tauri::command]
+fn refresh_shields_filters(
+    app: AppHandle,
+    state: State<'_, shields::ShieldsState>,
+) -> Result<usize, String> {
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| format!("Shields cache directory could not be resolved: {error}"))?;
+    shields::refresh_filter_lists(&state, &cache_dir)
 }
 
 #[tauri::command]
@@ -590,7 +1024,7 @@ fn dispatch_browser_shortcut(
         return Ok(());
     }
     let tab_id = if shortcut == "toggle-gemini" {
-        active_tab.ok_or_else(|| "Etkin sekme bulunamadı.".to_string())?
+        active_tab.unwrap_or_default()
     } else {
         tab_id
     };
@@ -627,25 +1061,22 @@ fn toggle_gemini_panel(
     app: AppHandle,
     state: State<'_, BrowserState>,
     visible: bool,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
 ) -> Result<(), String> {
-    if visible
-        && (![x, y, width, height].iter().all(|value| value.is_finite())
-            || x < 0.0
-            || y < TOOLBAR_HEIGHT
-            || width <= 0.0
-            || height <= 0.0)
-    {
-        return Err("Gemini panel bounds are invalid.".into());
-    }
-
     if visible {
         let window = app
             .get_window("main")
             .ok_or_else(|| "Ana pencere bulunamadı.".to_string())?;
+        let (window_width, window_height) = logical_window_dimensions(&window)?;
+        let width = window_width.min(GEMINI_PANEL_WIDTH).max(1.0);
+        let height = (window_height - TOOLBAR_HEIGHT).max(1.0);
+
+        *state
+            .gemini_open
+            .lock()
+            .map_err(|_| "Gemini panel state is unavailable.".to_string())? = true;
+
+        update_active_tab_webview_bounds(&app, &state, &window)?;
+
         if app.get_webview("gemini-sidebar").is_none() {
             let url = Url::parse(GEMINI_URL)
                 .map_err(|error| format!("Gemini address is invalid: {error}"))?;
@@ -664,25 +1095,30 @@ fn toggle_gemini_panel(
             window
                 .add_child(
                     WebviewBuilder::new("gemini-sidebar", WebviewUrl::External(url))
+                        .user_agent(GEMINI_USER_AGENT)
+                        .background_color(Color(11, 15, 25, 255))
                         .initialization_script(shortcut_script)
-                        .user_agent(GEMINI_USER_AGENT),
-                    LogicalPosition::new(x, y),
+                        .on_page_load(|_, payload| {
+                            let event = match payload.event() {
+                                PageLoadEvent::Started => "started",
+                                PageLoadEvent::Finished => "finished",
+                            };
+                            eprintln!("Gemini page load {event}: {}", payload.url());
+                        }),
+                    LogicalPosition::new(0.0, TOOLBAR_HEIGHT),
                     LogicalSize::new(width, height),
                 )
                 .map_err(|error| format!("Gemini WebView could not be created: {error}"))?;
         }
 
-        *state
-            .gemini_open
-            .lock()
-            .map_err(|_| "Gemini panel state is unavailable.".to_string())? = true;
         let webview = app
             .get_webview("gemini-sidebar")
             .ok_or_else(|| "Gemini WebView could not be found.".to_string())?;
         webview
-            .set_position(LogicalPosition::new(x, y))
+            .set_position(LogicalPosition::new(0.0, TOOLBAR_HEIGHT))
             .and_then(|_| webview.set_size(LogicalSize::new(width, height)))
             .and_then(|_| webview.show())
+            .and_then(|_| webview.set_focus())
             .map_err(|error| format!("Gemini panel could not be shown: {error}"))?;
     } else {
         *state
@@ -694,6 +1130,10 @@ fn toggle_gemini_panel(
                 .hide()
                 .map_err(|error| format!("Gemini panel could not be hidden: {error}"))?;
         }
+        let window = app
+            .get_window("main")
+            .ok_or_else(|| "Ana pencere bulunamadı.".to_string())?;
+        update_active_tab_webview_bounds(&app, &state, &window)?;
     }
 
     Ok(())
@@ -735,15 +1175,15 @@ fn show_internal_tab(
     }
 
     let (width, height) = logical_window_dimensions(window)?;
-    let main_webview = app
-        .get_webview("main")
-        .ok_or_else(|| "Ana arayüz webview'ı bulunamadı.".to_string())?;
-    main_webview
-        .set_position(LogicalPosition::new(0.0, 0.0))
-        .and_then(|_| main_webview.set_size(LogicalSize::new(width, height)))
-        .and_then(|_| main_webview.show())
-        .map_err(|error| format!("Yeni sekme arayüzü gösterilemedi: {error}"))?;
-    set_active_tab(state, tab_id.to_string(), true)
+    let scratchpad_open = *state
+        .scratchpad_open
+        .lock()
+        .map_err(|_| "Scratchpad durumu kullanılamıyor.".to_string())?;
+
+    sync_main_webview_geometry(app, true, scratchpad_open, width, height)?;
+    set_active_tab(state, tab_id.to_string(), true)?;
+    raise_active_webview(app, state)?;
+    raise_gemini_webview(app, state, window)
 }
 
 fn update_webview_bounds(
@@ -756,7 +1196,6 @@ fn update_webview_bounds(
     scale_factor: f64,
 ) {
     if !scale_factor.is_finite() || scale_factor <= 0.0 {
-        eprintln!("Pencere ölçeği geçersiz: {scale_factor}");
         return;
     }
     let window_width = f64::from(physical_size.width) / scale_factor;
@@ -770,29 +1209,21 @@ fn update_webview_bounds(
     let window_height = f64::from(physical_size.height) / scale_factor;
     let height = (window_height - TOOLBAR_HEIGHT).max(1.0);
 
-    if let Some(main_webview) = app.get_webview("main") {
-        let main_height = if is_internal || scratchpad_open {
-            window_height
-        } else {
-            TOOLBAR_HEIGHT
-        };
-        if let Err(error) = main_webview
-            .set_position(LogicalPosition::new(0.0, 0.0))
-            .and_then(|_| main_webview.set_size(LogicalSize::new(window_width, main_height)))
-        {
-            eprintln!("Ana arayüz bounds güncellenemedi: {error}");
-        }
-    }
+    let _ = sync_main_webview_geometry(
+        app,
+        is_internal,
+        scratchpad_open,
+        window_width,
+        window_height,
+    );
+
     if !is_internal {
         if let Some(tab_id) = tab_id {
             if let Ok(label) = tab_label(&tab_id) {
                 if let Some(webview) = app.get_webview(&label) {
-                    if let Err(error) = webview
+                    let _ = webview
                         .set_position(LogicalPosition::new(left_offset, TOOLBAR_HEIGHT))
-                        .and_then(|_| webview.set_size(LogicalSize::new(child_width, height)))
-                    {
-                        eprintln!("Sekme webview boyutu güncellenemedi: {error}");
-                    }
+                        .and_then(|_| webview.set_size(LogicalSize::new(child_width, height)));
                 }
             }
         }
@@ -831,12 +1262,14 @@ fn sync_active_webview_bounds(
 ) -> Result<(), String> {
     if ![x, y, width, height].iter().all(|value| value.is_finite())
         || x < 0.0
-        || y < TOOLBAR_HEIGHT
+        || y < TOOLBAR_HEIGHT - 2.0
         || width <= 0.0
         || height <= 0.0
     {
         return Err("Webview sınırları geçersiz.".into());
     }
+
+    let safe_y = y.max(TOOLBAR_HEIGHT);
 
     *state
         .scratchpad_open
@@ -864,21 +1297,19 @@ fn sync_active_webview_bounds(
         .map_err(|_| "Dahili sekme durumu kullanılamıyor.".to_string())?
         .clone();
     let is_internal = internal_tab.as_deref() == Some(active_tab.as_str());
-    if let Some(main_webview) = app.get_webview("main") {
-        let main_height = if is_internal || scratchpad_open {
-            window_height
-        } else {
-            TOOLBAR_HEIGHT
-        };
-        main_webview
-            .set_position(LogicalPosition::new(0.0, 0.0))
-            .and_then(|_| main_webview.set_size(LogicalSize::new(window_width, main_height)))
-            .map_err(|error| format!("Ana arayüz bounds eşitlenemedi: {error}"))?;
-    }
-    update_gemini_webview_bounds(&app, gemini_open, window_width, window_height);
+
+    sync_main_webview_geometry(
+        &app,
+        is_internal,
+        scratchpad_open,
+        window_width,
+        window_height,
+    )?;
 
     if is_internal {
-        return Ok(());
+        update_gemini_webview_bounds(&app, gemini_open, window_width, window_height);
+        raise_active_webview(&app, &state)?;
+        return raise_gemini_webview(&app, &state, &window);
     }
 
     let label = tab_label(&active_tab)?;
@@ -886,9 +1317,11 @@ fn sync_active_webview_bounds(
         .get_webview(&label)
         .ok_or_else(|| "Etkin sekme webview'ı bulunamadı.".to_string())?;
     webview
-        .set_position(LogicalPosition::new(x, y))
+        .set_position(LogicalPosition::new(x, safe_y))
         .and_then(|_| webview.set_size(LogicalSize::new(width, height)))
-        .map_err(|error| format!("Sekme boyutu eşitlenemedi: {error}"))
+        .map_err(|error| format!("Sekme boyutu eşitlenemedi: {error}"))?;
+    raise_active_webview(&app, &state)?;
+    raise_gemini_webview(&app, &state, &window)
 }
 
 #[tauri::command]
@@ -919,7 +1352,8 @@ async fn open_tab(
         .get_webview("main")
         .ok_or_else(|| "Ana arayüz webview'ı bulunamadı.".to_string())?;
     main_webview
-        .set_size(LogicalSize::new(width, shell_height))
+        .set_position(LogicalPosition::new(0.0, 0.0))
+        .and_then(|_| main_webview.set_size(LogicalSize::new(width, shell_height)))
         .and_then(|_| main_webview.show())
         .map_err(|error| format!("Tarayıcı araç çubuğu gösterilemedi: {error}"))?;
 
@@ -948,7 +1382,9 @@ async fn open_tab(
         .and_then(|_| webview.set_size(LogicalSize::new(child_width, child_height)))
         .and_then(|_| webview.show())
         .map_err(|error| format!("Sekme gösterilemedi: {error}"))?;
-    set_active_tab(&state, tab_id, false)
+    set_active_tab(&state, tab_id, false)?;
+    raise_active_webview(&app, &state)?;
+    raise_gemini_webview(&app, &state, &window)
 }
 
 #[tauri::command]
@@ -979,7 +1415,8 @@ async fn navigate_tab(
         .get_webview("main")
         .ok_or_else(|| "Ana arayüz webview'ı bulunamadı.".to_string())?;
     main_webview
-        .set_size(LogicalSize::new(width, shell_height))
+        .set_position(LogicalPosition::new(0.0, 0.0))
+        .and_then(|_| main_webview.set_size(LogicalSize::new(width, shell_height)))
         .and_then(|_| main_webview.show())
         .map_err(|error| format!("Tarayıcı araç çubuğu gösterilemedi: {error}"))?;
 
@@ -1012,7 +1449,9 @@ async fn navigate_tab(
         .and_then(|_| webview.set_size(LogicalSize::new(child_width, child_height)))
         .and_then(|_| webview.show())
         .map_err(|error| format!("Sekme gösterilemedi: {error}"))?;
-    set_active_tab(&state, tab_id, false)
+    set_active_tab(&state, tab_id, false)?;
+    raise_active_webview(&app, &state)?;
+    raise_gemini_webview(&app, &state, &window)
 }
 
 #[tauri::command]
@@ -1028,9 +1467,7 @@ fn close_tab(
             .close()
             .map_err(|error| format!("Sekme kapatılamadı: {error}"))?;
     }
-    if let Err(error) = shields::clear_tab(&shields_state, &tab_id) {
-        eprintln!("Closed tab Shields state could not be cleared: {error}");
-    }
+    let _ = shields::clear_tab(&shields_state, &tab_id);
 
     let mut active_tab = state
         .active_tab
@@ -1068,8 +1505,12 @@ pub fn run() {
             get_shields_status,
             toggle_site_shields,
             get_cosmetic_resources,
+            get_cosmetic_filters,
+            refresh_shields_filters,
             check_network_request,
-            record_blocked_request
+            record_blocked_request,
+            export_all_cookies,
+            import_all_cookies
         ])
         .setup(|app| {
             let window = app
@@ -1085,10 +1526,17 @@ pub fn run() {
             main_webview.set_size(LogicalSize::new(width, TOOLBAR_HEIGHT))?;
 
             let app_handle = app.handle().clone();
+            if let Ok(cache_dir) = app_handle.path().app_cache_dir() {
+                let refresh_handle = app_handle.clone();
+                std::thread::spawn(move || {
+                    let state = refresh_handle.state::<shields::ShieldsState>();
+                    let _ = shields::refresh_filter_lists(&state, &cache_dir);
+                });
+            }
             let resize_window = window.clone();
             window.on_window_event(move |event| match event {
-                WindowEvent::Resized(physical_size) => match resize_window.scale_factor() {
-                    Ok(scale_factor) => {
+                WindowEvent::Resized(physical_size) => {
+                    if let Ok(scale_factor) = resize_window.scale_factor() {
                         let state = app_handle.state::<BrowserState>();
                         let (active_tab, is_internal, scratchpad_open, gemini_open) =
                             active_webview_layout(&state);
@@ -1102,8 +1550,7 @@ pub fn run() {
                             scale_factor,
                         );
                     }
-                    Err(error) => eprintln!("Pencere ölçeği okunamadı: {error}"),
-                },
+                }
                 WindowEvent::ScaleFactorChanged {
                     scale_factor,
                     new_inner_size,
@@ -1129,4 +1576,19 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("Droothe Browser başlatılamadı");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ddm_download_link;
+    use url::Url;
+
+    #[test]
+    fn ddm_download_link_encodes_the_source_url() {
+        let url = Url::parse("https://example.com/file?a=1&b=two").expect("valid URL");
+        assert_eq!(
+            ddm_download_link(&url),
+            "ddm://download?url=https%3A%2F%2Fexample.com%2Ffile%3Fa%3D1%26b%3Dtwo"
+        );
+    }
 }

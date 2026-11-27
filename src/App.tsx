@@ -5,6 +5,7 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import NewTabView from "./components/NewTabView";
 import NavigationBar from "./components/NavigationBar";
 import ScratchpadDrawer from "./components/ScratchpadDrawer";
+import VaultModal from "./components/VaultModal";
 import TitleTabBar, { BrowserTab } from "./components/TitleTabBar";
 import {
   fallbackTabTitle,
@@ -36,6 +37,7 @@ function App() {
   const [isScratchpadOpen, setIsScratchpadOpen] = useState(false);
   const [isScratchpadMounted, setIsScratchpadMounted] = useState(false);
   const [isGeminiOpen, setIsGeminiOpen] = useState(false);
+  const [isVaultOpen, setIsVaultOpen] = useState(false);
   const nextId = useRef(1);
   const viewportRef = useRef<HTMLDivElement>(null);
   const addressInputRef = useRef<HTMLInputElement>(null);
@@ -340,10 +342,6 @@ function App() {
         });
         await invoke("toggle_gemini_panel", {
           visible: isGeminiOpen,
-          x: 0,
-          y: 84,
-          width: GEMINI_PANEL_WIDTH,
-          height,
         });
       } catch (reason) {
         setError(String(reason));
@@ -413,14 +411,21 @@ function App() {
         {activeTab && <span className="sr-only">{activeTab.title}</span>}
       </header>
       <div ref={viewportRef} className="relative min-h-0 flex-1 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setIsVaultOpen(true)}
+          className="absolute right-3 top-3 z-20 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] shadow-lg hover:border-[var(--accent-primary)]"
+        >
+          Kasa
+        </button>
         {activeIsNewTab && (
           <div
             className="h-full min-w-0"
             style={{
-              marginLeft: isGeminiOpen ? `${GEMINI_PANEL_WIDTH}px` : 0,
+              boxSizing: "border-box",
+              paddingLeft: isGeminiOpen ? `${GEMINI_PANEL_WIDTH}px` : 0,
               width: `max(0px, calc(100% - ${
-                (isGeminiOpen ? GEMINI_PANEL_WIDTH : 0) +
-                (isScratchpadOpen ? SCRATCHPAD_WIDTH : 0)
+                isScratchpadOpen ? SCRATCHPAD_WIDTH : 0
               }px))`,
             }}
           >
@@ -436,6 +441,11 @@ function App() {
           onError={handleError}
         />
       )}
+      <VaultModal
+        open={isVaultOpen}
+        onClose={() => setIsVaultOpen(false)}
+        onError={handleError}
+      />
     </div>
   );
 }
