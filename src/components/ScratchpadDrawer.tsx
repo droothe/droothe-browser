@@ -56,7 +56,6 @@ export default function ScratchpadDrawer({
   const frameRef = useRef<number | null>(null);
   const drawingRef = useRef(false);
   const currentStrokeRef = useRef<Stroke | null>(null);
-  const draggingTextRef = useRef<{ id: string; offsetX: number; offsetY: number } | null>(null);
   const historyRef = useRef<ScratchpadScene[]>([]);
   const [scene, setScene] = useState<ScratchpadScene>(EMPTY_SCENE);
   const [tool, setTool] = useState<Tool>("text");
@@ -165,7 +164,7 @@ export default function ScratchpadDrawer({
     });
   }
 
-  useEffect(() => redraw(scene), [scene, open]);
+  useEffect(() => redraw(scene), [scene, open, tool]);
 
   function pointFromEvent(event: React.PointerEvent<HTMLCanvasElement>) {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -183,35 +182,6 @@ export default function ScratchpadDrawer({
   function handlePointerDown(event: React.PointerEvent<HTMLCanvasElement>) {
     event.currentTarget.setPointerCapture(event.pointerId);
     const point = pointFromEvent(event);
-    if (tool === "text") {
-      const hit = [...scene.textNodes].reverse().find((node) => {
-        const lineCount = Math.max(1, node.text.split("\n").length);
-        return (
-          point.x >= node.x - 4 &&
-          point.x <= node.x + 280 &&
-          point.y >= node.y - 14 &&
-          point.y <= node.y + lineCount * 18
-        );
-      });
-      if (hit) {
-        pushHistory();
-        draggingTextRef.current = {
-          id: hit.id,
-          offsetX: point.x - hit.x,
-          offsetY: point.y - hit.y,
-        };
-        return;
-      }
-      const text = window.prompt("Metin veya yapıştırılan bağlantı:");
-      if (text?.trim()) {
-        pushHistory();
-        updateScene((current) => ({
-          ...current,
-          textNodes: [...current.textNodes, { id: crypto.randomUUID(), x: point.x, y: point.y, text: text.trim() }],
-        }));
-      }
-      return;
-    }
     pushHistory();
     drawingRef.current = true;
     currentStrokeRef.current = {
@@ -223,19 +193,6 @@ export default function ScratchpadDrawer({
   }
 
   function handlePointerMove(event: React.PointerEvent<HTMLCanvasElement>) {
-    if (tool === "text" && draggingTextRef.current) {
-      const point = pointFromEvent(event);
-      const drag = draggingTextRef.current;
-      updateScene((current) => ({
-        ...current,
-        textNodes: current.textNodes.map((node) =>
-          node.id === drag.id
-            ? { ...node, x: point.x - drag.offsetX, y: point.y - drag.offsetY }
-            : node,
-        ),
-      }));
-      return;
-    }
     if (!drawingRef.current || !currentStrokeRef.current) return;
     const point = pointFromEvent(event);
     currentStrokeRef.current.points.push(point);
@@ -246,10 +203,6 @@ export default function ScratchpadDrawer({
   }
 
   function handlePointerUp() {
-    if (draggingTextRef.current) {
-      draggingTextRef.current = null;
-      return;
-    }
     if (!drawingRef.current || !currentStrokeRef.current) return;
     drawingRef.current = false;
     const stroke = currentStrokeRef.current;
@@ -291,32 +244,10 @@ export default function ScratchpadDrawer({
     if (previous) setScene(previous);
   }
 
-  function editTextAt(event: React.MouseEvent<HTMLCanvasElement>) {
-    if (tool !== "text") return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const y = event.clientY - rect.top;
-    const hit = [...scene.textNodes].reverse().find((node) =>
-      x >= node.x - 4 &&
-      x <= node.x + 280 &&
-      y >= node.y - 14 &&
-      y <= node.y + Math.max(1, node.text.split("\n").length) * 18,
-    );
-    if (!hit) return;
-    const text = window.prompt("Metni düzenle:", hit.text);
-    if (text === null) return;
+  function clearScratchpad() {
+    if (scene.strokes.length === 0 && scene.textNodes.length === 0 && !scene.quickText) return;
     pushHistory();
-    updateScene((current) => ({
-      ...current,
-      textNodes: current.textNodes.map((node) =>
-        node.id === hit.id ? { ...node, text: text.trim() } : node,
-      ),
-    }));
-  }
-
-  function clearCanvas() {
-    pushHistory();
-    setScene((current) => ({ ...current, strokes: [], textNodes: [] }));
+    setScene(EMPTY_SCENE);
   }
 
   async function copyAll() {
@@ -344,9 +275,14 @@ export default function ScratchpadDrawer({
           <h2 className="text-sm font-semibold">Scratchpad</h2>
           <kbd className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">"</kbd>
         </div>
-        <button type="button" aria-label="Close scratchpad" onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">
-          <X size={16} />
-        </button>
+        <div className="flex items-center gap-1">
+          <button type="button" title="Temizle" aria-label="Scratchpad'i temizle" onClick={clearScratchpad} disabled={scene.strokes.length === 0 && scene.textNodes.length === 0 && !scene.quickText} className="flex h-7 items-center gap-1 rounded-md px-2 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-hover)] disabled:opacity-40">
+            <Trash2 size={14} />Temizle
+          </button>
+          <button type="button" aria-label="Close scratchpad" onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)]">
+            <X size={16} />
+          </button>
+        </div>
       </header>
 
       <div className="flex items-center gap-1 border-b border-[var(--border-subtle)] px-2 py-2">
@@ -362,36 +298,56 @@ export default function ScratchpadDrawer({
           ))}
           <button type="button" onClick={() => setWidth(width === 3 ? 8 : 3)} className="ml-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px]">{width === 3 ? "İnce" : "Kalın"}</button>
           <button type="button" title="Geri al" onClick={undo} className="ml-auto flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"><RotateCcw size={14} /></button>
-          <button type="button" title="Temizle" onClick={clearCanvas} className="flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"><Trash2 size={14} /></button>
         </div>
       )}
 
-      <div className="relative min-h-[240px] flex-1">
-        <canvas
-          ref={canvasRef}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          onDoubleClick={editTextAt}
-          className={`h-full w-full touch-none ${tool === "draw" ? "cursor-crosshair" : "cursor-text"}`}
-        />
-        {scene.strokes.length === 0 && scene.textNodes.length === 0 && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-[var(--text-muted)]">
-            {tool === "text" ? "Herhangi bir yere tıkla ve yaz" : "Kalemle çizime başla"}
-          </div>
-        )}
-      </div>
-
-      <textarea
-        value={scene.quickText}
-        onChange={(event) => setScene((current) => ({ ...current, quickText: event.target.value }))}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") onClose();
-        }}
-        placeholder="Hızlı yapıştırma..."
-        className="h-20 shrink-0 resize-none border-t border-[var(--border-subtle)] bg-transparent px-3 py-2 text-sm outline-none"
-      />
+      {tool === "draw" ? (
+        <div className="relative min-h-[240px] flex-1">
+          <canvas
+            ref={canvasRef}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            className="h-full w-full touch-none cursor-crosshair"
+          />
+          {scene.strokes.length === 0 && scene.textNodes.length === 0 && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-[var(--text-muted)]">
+              Kalemle çizime başla
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="flex min-h-[240px] flex-1 flex-col gap-3 overflow-y-auto p-3">
+          {scene.textNodes.map((node) => (
+            <textarea
+              key={node.id}
+              aria-label="Scratchpad metni"
+              value={node.text}
+              onChange={(event) => {
+                const text = event.target.value;
+                updateScene((current) => ({
+                  ...current,
+                  textNodes: current.textNodes.map((item) =>
+                    item.id === node.id ? { ...item, text } : item,
+                  ),
+                }));
+              }}
+              className="min-h-16 w-full resize-y rounded-md border border-[var(--border-subtle)] bg-transparent px-2 py-1.5 text-sm outline-none focus:border-[var(--accent-primary)]"
+            />
+          ))}
+          <textarea
+            value={scene.quickText}
+            onChange={(event) => setScene((current) => ({ ...current, quickText: event.target.value }))}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") onClose();
+            }}
+            placeholder="Metin yaz veya yapıştır..."
+            aria-label="Scratchpad metni"
+            className="min-h-24 w-full flex-1 resize-y rounded-md border border-[var(--border-subtle)] bg-transparent px-2 py-1.5 text-sm outline-none focus:border-[var(--accent-primary)]"
+          />
+        </div>
+      )}
 
       <footer className="flex items-center justify-between border-t border-[var(--border-subtle)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
         <button type="button" onClick={addCurrentPage} disabled={!currentPage} className="hover:text-[var(--text-primary)] disabled:opacity-40">+ Sayfayı ekle</button>
