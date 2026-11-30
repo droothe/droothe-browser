@@ -1,14 +1,15 @@
-import { Lock, ShieldCheck, X } from "lucide-react";
+import { Download, Lock, ShieldCheck, X } from "lucide-react";
 import { FormEvent, useState } from "react";
 import { useVault } from "../lib/vaultContext";
 
 type VaultModalProps = {
   open: boolean;
   onClose: () => void;
+  onOpenImport?: () => void;
   onError: (message: string) => void;
 };
 
-export default function VaultModal({ open, onClose, onError }: VaultModalProps) {
+export default function VaultModal({ open, onClose, onOpenImport, onError }: VaultModalProps) {
   const { session, lastBackupAt, login, lock, backupNow } = useVault();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -87,6 +88,20 @@ export default function VaultModal({ open, onClose, onError }: VaultModalProps) 
             </button>
             <button type="button" onClick={lock} className="flex h-10 w-full items-center justify-center gap-2 rounded-lg text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
               <Lock size={14} /> Kasayı Kilitle
+            </button>
+          </div>
+        )}
+        {onOpenImport && (
+          <div className="mt-4 border-t border-[var(--border-subtle)] pt-3">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenImport();
+              }}
+              className="flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)]"
+            >
+              <Download size={13} /> Başka Tarayıcıdan Veri Aktar
             </button>
           </div>
         )}
