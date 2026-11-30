@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import ImportBrowserModal from "./components/ImportBrowserModal";
 import NewTabView from "./components/NewTabView";
 import NavigationBar from "./components/NavigationBar";
 import ScratchpadDrawer from "./components/ScratchpadDrawer";
@@ -38,11 +39,13 @@ function App() {
   const [isScratchpadMounted, setIsScratchpadMounted] = useState(false);
   const [isGeminiOpen, setIsGeminiOpen] = useState(false);
   const [isVaultOpen, setIsVaultOpen] = useState(false);
+  const [isImportOpen, setIsImportOpen] = useState(false);
   const nextId = useRef(1);
   const viewportRef = useRef<HTMLDivElement>(null);
   const addressInputRef = useRef<HTMLInputElement>(null);
   const closedTabs = useRef<BrowserTab[]>([]);
   const shortcutActionsRef = useRef<ShortcutActions | null>(null);
+  const boundsSyncQueue = useRef<Promise<void>>(Promise.resolve());
 
   const activeTab = tabs.find((tab) => tab.id === activeId);
   const activeIsNewTab = Boolean(activeTab && isNewTabUrl(activeTab.url));
@@ -320,38 +323,39 @@ function App() {
     if (!viewport || !activeId) return;
 
     const currentWindow = getCurrentWindow();
-    const syncBounds = async () => {
-      try {
-        const rect = viewport.getBoundingClientRect();
-        const [innerSize, scaleFactor] = await Promise.all([
-          currentWindow.innerSize(),
-          currentWindow.scaleFactor(),
-        ]);
-        const viewportWidth = rect.width > 0 ? rect.width : innerSize.width / scaleFactor;
-        const height = Math.max(1, innerSize.height / scaleFactor - 84);
-        const leftOffset = isGeminiOpen ? GEMINI_PANEL_WIDTH : 0;
-        const rightOffset = isScratchpadOpen ? SCRATCHPAD_WIDTH : 0;
-        const width = Math.max(200, viewportWidth - leftOffset - rightOffset);
-        await invoke("sync_active_webview_bounds", {
-          x: leftOffset,
-          y: 84,
-          width,
-          height,
-          scratchpadOpen: isScratchpadOpen,
-          geminiOpen: isGeminiOpen,
+    let cancelled = false;
+    const syncBounds = () => {
+      boundsSyncQueue.current = boundsSyncQueue.current
+        .then(async () => {
+          if (cancelled) return;
+          const rect = viewport.getBoundingClientRect();
+          const [innerSize, scaleFactor] = await Promise.all([
+            currentWindow.innerSize(),
+            currentWindow.scaleFactor(),
+          ]);
+          if (cancelled) return;
+          const viewportWidth = rect.width > 0 ? rect.width : innerSize.width / scaleFactor;
+          const height = Math.max(1, innerSize.height / scaleFactor - 84);
+          const leftOffset = isGeminiOpen ? GEMINI_PANEL_WIDTH : 0;
+          const rightOffset = isScratchpadOpen ? SCRATCHPAD_WIDTH : 0;
+          const width = Math.max(200, viewportWidth - leftOffset - rightOffset);
+          await invoke("sync_active_webview_bounds", {
+            x: leftOffset,
+            y: 84,
+            width,
+            height,
+            scratchpadOpen: isScratchpadOpen,
+            geminiOpen: isGeminiOpen,
+          });
+        })
+        .catch((reason) => {
+          if (!cancelled) setError(String(reason));
         });
-        await invoke("toggle_gemini_panel", {
-          visible: isGeminiOpen,
-        });
-      } catch (reason) {
-        setError(String(reason));
-      }
     };
 
     const observer = new ResizeObserver(() => void syncBounds());
     observer.observe(viewport);
     let unlistenResize: (() => void) | undefined;
-    let cancelled = false;
     void currentWindow
       .onResized(() => void syncBounds())
       .then((stopListening) => {
@@ -369,7 +373,7 @@ function App() {
       unlistenResize?.();
       observer.disconnect();
     };
-  }, [activeId, activeIsNewTab, isScratchpadOpen, isGeminiOpen]);
+  }, [activeId, isScratchpadOpen, isGeminiOpen]);
 
   async function reloadGemini() {
     try {
@@ -406,6 +410,8 @@ function App() {
           onToggleScratchpad={() => setIsScratchpadOpen((open) => !open)}
           onToggleGemini={() => setIsGeminiOpen((open) => !open)}
           onReloadGemini={() => void reloadGemini()}
+          onOpenVault={() => setIsVaultOpen(true)}
+          onOpenImport={() => setIsImportOpen(true)}
           onError={handleError}
         />
         {activeTab && <span className="sr-only">{activeTab.title}</span>}
@@ -444,6 +450,13 @@ function App() {
       <VaultModal
         open={isVaultOpen}
         onClose={() => setIsVaultOpen(false)}
+        onOpenImport={() => setIsImportOpen(true)}
+        onError={handleError}
+      />
+      <ImportBrowserModal
+        open={isImportOpen}
+        onClose={() => setIsImportOpen(false)}
+        onNavigate={(url) => void navigateTo(url)}
         onError={handleError}
       />
     </div>

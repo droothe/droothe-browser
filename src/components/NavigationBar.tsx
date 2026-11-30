@@ -1,6 +1,7 @@
 import {
   ArrowLeft,
   ArrowRight,
+  Download,
   Info,
   KeyRound,
   RotateCw,
@@ -30,6 +31,8 @@ type NavigationBarProps = {
   onToggleScratchpad: () => void;
   onToggleGemini: () => void;
   onReloadGemini: () => void;
+  onOpenVault: () => void;
+  onOpenImport: () => void;
   onError: (message: string) => void;
 };
 
@@ -74,6 +77,8 @@ export default function NavigationBar({
   onToggleScratchpad,
   onToggleGemini,
   onReloadGemini,
+  onOpenVault,
+  onOpenImport,
   onError,
 }: NavigationBarProps) {
   const isSecure = address.trim().toLowerCase().startsWith("https://");
@@ -145,6 +150,7 @@ export default function NavigationBar({
                 type="button"
                 aria-label="Droothe Vault"
                 title="Droothe Vault"
+                onClick={onOpenVault}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-secondary)]"
               >
                 <KeyRound size={14} />
@@ -187,11 +193,15 @@ export default function NavigationBar({
           >
             <Sparkles size={16} />
           </button>
+          <ToolbarButton label="Tarayıcıdan Veri Aktar" onClick={onOpenImport}>
+            <Download size={16} />
+          </ToolbarButton>
           <ThemeSwitcher />
           <button
             type="button"
             aria-label="Settings"
             title="Settings"
+            onClick={onOpenImport}
             className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Settings size={16} />

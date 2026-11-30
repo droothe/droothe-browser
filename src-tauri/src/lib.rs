@@ -1,3 +1,4 @@
+mod importer;
 mod shields;
 
 use serde::{Deserialize, Serialize};
@@ -13,11 +14,10 @@ const TOOLBAR_HEIGHT: f64 = 84.0;
 const SCRATCHPAD_WIDTH: f64 = 360.0;
 const GEMINI_PANEL_WIDTH: f64 = 360.0;
 const GEMINI_URL: &str = "https://gemini.google.com";
-const GEMINI_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SerializableCookie {
+pub(crate) struct SerializableCookie {
     name: String,
     value: String,
     domain: String,
@@ -194,13 +194,14 @@ fn update_gemini_webview_bounds(
     open: bool,
     window_width: f64,
     window_height: f64,
-) {
+) -> Result<(), String> {
     let Some(webview) = app.get_webview("gemini-sidebar") else {
-        return;
+        return Ok(());
     };
     if !open {
-        let _ = webview.hide();
-        return;
+        return webview
+            .hide()
+            .map_err(|error| format!("Gemini panel could not be hidden: {error}"));
     }
 
     let width = window_width.min(GEMINI_PANEL_WIDTH).max(1.0);
@@ -210,18 +211,17 @@ fn update_gemini_webview_bounds(
         .and_then(|_| webview.set_size(LogicalSize::new(width, height)))
         .and_then(|_| webview.show())
     {
-        eprintln!("Gemini panel bounds could not be updated: {error}");
+        return Err(format!("Gemini panel bounds could not be updated: {error}"));
     }
+    Ok(())
 }
 
 fn raise_webview(app: &AppHandle, label: &str) -> Result<(), String> {
     if let Some(webview) = app.get_webview(label) {
         webview
             .show()
-            .map_err(|error| format!("{label} WebView gösterilemedi: {error}"))?;
-        if label == "gemini-sidebar" {
-            let _ = webview.set_focus();
-        }
+            .and_then(|_| webview.set_focus())
+            .map_err(|error| format!("{label} WebView gösterilemedi veya odaklanamadı: {error}"))?;
     }
     Ok(())
 }
@@ -259,43 +259,78 @@ fn raise_gemini_webview(
         .map_err(|_| "Gemini panel state is unavailable.".to_string())?;
     if open {
         let (window_width, window_height) = logical_window_dimensions(window)?;
-        update_gemini_webview_bounds(app, true, window_width, window_height);
+        update_gemini_webview_bounds(app, true, window_width, window_height)?;
         raise_webview(app, "gemini-sidebar")?;
     }
     Ok(())
 }
 
-fn update_active_tab_webview_bounds(
+fn set_gemini_panel_visible(
     app: &AppHandle,
     state: &BrowserState,
     window: &Window,
+    visible: bool,
 ) -> Result<(), String> {
-    let (active_tab, is_internal, scratchpad_open, _) = active_webview_layout(state);
-    let (window_width, window_height) = logical_window_dimensions(window)?;
-    sync_main_webview_geometry(
-        app,
-        is_internal,
-        scratchpad_open,
-        window_width,
-        window_height,
-    )?;
+    *state
+        .gemini_open
+        .lock()
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())? = visible;
 
-    let Some(active_tab) = active_tab else {
-        return Ok(());
-    };
-    if is_internal {
+    if !visible {
+        if let Some(webview) = app.get_webview("gemini-sidebar") {
+            webview
+                .hide()
+                .map_err(|error| format!("Gemini panel could not be hidden: {error}"))?;
+        }
         return Ok(());
     }
 
-    let label = tab_label(&active_tab)?;
-    let Some(webview) = app.get_webview(&label) else {
-        return Ok(());
-    };
-    let (x, width, height) = child_webview_dimensions(state, window)?;
+    let (window_width, window_height) = logical_window_dimensions(window)?;
+    let width = window_width.min(GEMINI_PANEL_WIDTH).max(1.0);
+    let height = (window_height - TOOLBAR_HEIGHT).max(1.0);
+
+    if app.get_webview("gemini-sidebar").is_none() {
+        let url = Url::parse(GEMINI_URL)
+            .map_err(|error| format!("Gemini address is invalid: {error}"))?;
+        let shortcut_script = r#"(() => {
+  document.addEventListener("keydown", (event) => {
+    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.key.toLowerCase() !== "g") return;
+    event.preventDefault();
+    event.stopPropagation();
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (typeof invoke === "function") {
+      void invoke("dispatch_browser_shortcut", { tabId: "", shortcut: "toggle-gemini" })
+        .catch((error) => console.error("Browser shortcut failed:", error));
+    }
+  }, true);
+})();"#;
+        window
+            .add_child(
+                WebviewBuilder::new("gemini-sidebar", WebviewUrl::External(url))
+                    .background_color(Color(11, 15, 25, 255))
+                    .initialization_script(shortcut_script)
+                    .on_page_load(|_, payload| {
+                        let event = match payload.event() {
+                            PageLoadEvent::Started => "started",
+                            PageLoadEvent::Finished => "finished",
+                        };
+                        eprintln!("Gemini page load {event}: {}", payload.url());
+                    }),
+                LogicalPosition::new(0.0, TOOLBAR_HEIGHT),
+                LogicalSize::new(width, height),
+            )
+            .map_err(|error| format!("Gemini WebView could not be created: {error}"))?;
+    }
+
+    let webview = app
+        .get_webview("gemini-sidebar")
+        .ok_or_else(|| "Gemini WebView could not be found.".to_string())?;
     webview
-        .set_position(LogicalPosition::new(x, TOOLBAR_HEIGHT))
+        .set_position(LogicalPosition::new(0.0, TOOLBAR_HEIGHT))
         .and_then(|_| webview.set_size(LogicalSize::new(width, height)))
-        .map_err(|error| format!("Etkin sekme boyutu eşitlenemedi: {error}"))
+        .and_then(|_| webview.show())
+        .map_err(|error| format!("Gemini panel could not be shown: {error}"))?;
+    Ok(())
 }
 
 fn create_tab_webview(
@@ -872,37 +907,110 @@ fn export_all_cookies(app: AppHandle) -> Result<Vec<SerializableCookie>, String>
     Ok(cookies)
 }
 
-#[tauri::command]
-fn import_all_cookies(app: AppHandle, cookies: Vec<SerializableCookie>) -> Result<(), String> {
+fn apply_cookies_to_webviews(
+    app: &AppHandle,
+    cookies: &[SerializableCookie],
+) -> Result<(usize, usize), String> {
     let webviews = app.webviews();
-    if webviews.is_empty() {
+    let Some(webview) = webviews.into_values().next() else {
         return Err("Aktif WebView bulunamadı.".into());
-    }
+    };
 
-    for webview in webviews.into_values() {
-        for item in &cookies {
-            let same_site = match item.same_site.as_str() {
-                "Strict" => cookie::SameSite::Strict,
-                "Lax" => cookie::SameSite::Lax,
-                _ => cookie::SameSite::None,
-            };
-            let mut builder = cookie::CookieBuilder::new(item.name.clone(), item.value.clone())
-                .domain(item.domain.clone())
-                .path(item.path.clone())
-                .secure(item.secure)
-                .http_only(item.http_only)
-                .same_site(same_site);
-            if let Some(expires) = item.expires {
-                if let Ok(datetime) = cookie::time::OffsetDateTime::from_unix_timestamp(expires) {
-                    builder = builder.expires(cookie::Expiration::DateTime(datetime));
-                }
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+
+    for item in cookies {
+        if item.name.is_empty() || item.domain.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let same_site = match item.same_site.as_str() {
+            "Strict" => cookie::SameSite::Strict,
+            "Lax" => cookie::SameSite::Lax,
+            _ => cookie::SameSite::None,
+        };
+        let mut builder = cookie::CookieBuilder::new(item.name.clone(), item.value.clone())
+            .domain(item.domain.clone())
+            .path(item.path.clone())
+            .secure(item.secure)
+            .http_only(item.http_only)
+            .same_site(same_site);
+        if let Some(expires) = item.expires {
+            if let Ok(datetime) = cookie::time::OffsetDateTime::from_unix_timestamp(expires) {
+                builder = builder.expires(cookie::Expiration::DateTime(datetime));
             }
-            webview
-                .set_cookie(builder.build())
-                .map_err(|error| format!("Çerez içe aktarılamadı: {error}"))?;
+        }
+        if webview.set_cookie(builder.build()).is_ok() {
+            imported += 1;
+        } else {
+            skipped += 1;
         }
     }
+
+    Ok((imported, skipped))
+}
+
+#[tauri::command]
+fn import_all_cookies(app: AppHandle, cookies: Vec<SerializableCookie>) -> Result<(), String> {
+    apply_cookies_to_webviews(&app, &cookies)?;
     Ok(())
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserImportResponse {
+    browser_name: String,
+    profile_name: String,
+    bookmarks: Vec<importer::ImportedBookmark>,
+    passwords: Vec<importer::ImportedPassword>,
+    history: Vec<importer::ImportedHistoryItem>,
+    cookies_imported: usize,
+    cookies_skipped: usize,
+    cookies_app_bound: usize,
+    passwords_app_bound: usize,
+    warnings: Vec<String>,
+}
+
+#[tauri::command]
+fn detect_installed_browsers() -> Vec<importer::DetectedBrowser> {
+    importer::detect_browsers()
+}
+
+#[tauri::command]
+fn import_browser_data(
+    app: AppHandle,
+    request: importer::ImportRequest,
+) -> Result<BrowserImportResponse, String> {
+    let mut outcome = importer::run_import(&request);
+    let mut cookies_imported = 0usize;
+    let mut cookies_skipped = 0usize;
+
+    if request.import_cookies && !outcome.cookies.is_empty() {
+        match apply_cookies_to_webviews(&app, &outcome.cookies) {
+            Ok((imported, skipped)) => {
+                cookies_imported = imported;
+                cookies_skipped = skipped;
+            }
+            Err(err) => {
+                outcome
+                    .warnings
+                    .push(format!("Çerezler WebView'a yazılamadı: {err}"));
+            }
+        }
+    }
+
+    Ok(BrowserImportResponse {
+        browser_name: outcome.browser_name,
+        profile_name: outcome.profile_name,
+        bookmarks: outcome.bookmarks,
+        passwords: outcome.passwords,
+        history: outcome.history,
+        cookies_imported,
+        cookies_skipped,
+        cookies_app_bound: outcome.cookies_app_bound,
+        passwords_app_bound: outcome.passwords_app_bound,
+        warnings: outcome.warnings,
+    })
 }
 
 #[tauri::command]
@@ -1057,89 +1165,6 @@ fn win_close(window: Window) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn toggle_gemini_panel(
-    app: AppHandle,
-    state: State<'_, BrowserState>,
-    visible: bool,
-) -> Result<(), String> {
-    if visible {
-        let window = app
-            .get_window("main")
-            .ok_or_else(|| "Ana pencere bulunamadı.".to_string())?;
-        let (window_width, window_height) = logical_window_dimensions(&window)?;
-        let width = window_width.min(GEMINI_PANEL_WIDTH).max(1.0);
-        let height = (window_height - TOOLBAR_HEIGHT).max(1.0);
-
-        *state
-            .gemini_open
-            .lock()
-            .map_err(|_| "Gemini panel state is unavailable.".to_string())? = true;
-
-        update_active_tab_webview_bounds(&app, &state, &window)?;
-
-        if app.get_webview("gemini-sidebar").is_none() {
-            let url = Url::parse(GEMINI_URL)
-                .map_err(|error| format!("Gemini address is invalid: {error}"))?;
-            let shortcut_script = r#"(() => {
-  document.addEventListener("keydown", (event) => {
-    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.key.toLowerCase() !== "g") return;
-    event.preventDefault();
-    event.stopPropagation();
-    const invoke = window.__TAURI_INTERNALS__?.invoke;
-    if (typeof invoke === "function") {
-      void invoke("dispatch_browser_shortcut", { tabId: "", shortcut: "toggle-gemini" })
-        .catch((error) => console.error("Browser shortcut failed:", error));
-    }
-  }, true);
-})();"#;
-            window
-                .add_child(
-                    WebviewBuilder::new("gemini-sidebar", WebviewUrl::External(url))
-                        .user_agent(GEMINI_USER_AGENT)
-                        .background_color(Color(11, 15, 25, 255))
-                        .initialization_script(shortcut_script)
-                        .on_page_load(|_, payload| {
-                            let event = match payload.event() {
-                                PageLoadEvent::Started => "started",
-                                PageLoadEvent::Finished => "finished",
-                            };
-                            eprintln!("Gemini page load {event}: {}", payload.url());
-                        }),
-                    LogicalPosition::new(0.0, TOOLBAR_HEIGHT),
-                    LogicalSize::new(width, height),
-                )
-                .map_err(|error| format!("Gemini WebView could not be created: {error}"))?;
-        }
-
-        let webview = app
-            .get_webview("gemini-sidebar")
-            .ok_or_else(|| "Gemini WebView could not be found.".to_string())?;
-        webview
-            .set_position(LogicalPosition::new(0.0, TOOLBAR_HEIGHT))
-            .and_then(|_| webview.set_size(LogicalSize::new(width, height)))
-            .and_then(|_| webview.show())
-            .and_then(|_| webview.set_focus())
-            .map_err(|error| format!("Gemini panel could not be shown: {error}"))?;
-    } else {
-        *state
-            .gemini_open
-            .lock()
-            .map_err(|_| "Gemini panel state is unavailable.".to_string())? = false;
-        if let Some(webview) = app.get_webview("gemini-sidebar") {
-            webview
-                .hide()
-                .map_err(|error| format!("Gemini panel could not be hidden: {error}"))?;
-        }
-        let window = app
-            .get_window("main")
-            .ok_or_else(|| "Ana pencere bulunamadı.".to_string())?;
-        update_active_tab_webview_bounds(&app, &state, &window)?;
-    }
-
-    Ok(())
-}
-
-#[tauri::command]
 fn reload_gemini_panel(app: AppHandle) -> Result<(), String> {
     let webview = app
         .get_webview("gemini-sidebar")
@@ -1228,7 +1253,10 @@ fn update_webview_bounds(
             }
         }
     }
-    update_gemini_webview_bounds(app, gemini_open, window_width, window_height);
+    if let Err(error) = update_gemini_webview_bounds(app, gemini_open, window_width, window_height)
+    {
+        eprintln!("{error}");
+    }
 }
 
 #[tauri::command]
@@ -1275,14 +1303,11 @@ fn sync_active_webview_bounds(
         .scratchpad_open
         .lock()
         .map_err(|_| "Scratchpad durumu kullanılamıyor.".to_string())? = scratchpad_open;
-    *state
-        .gemini_open
-        .lock()
-        .map_err(|_| "Gemini panel state is unavailable.".to_string())? = gemini_open;
 
     let window = app
         .get_window("main")
         .ok_or_else(|| "Ana pencere bulunamadı.".to_string())?;
+    set_gemini_panel_visible(&app, &state, &window, gemini_open)?;
     let (window_width, window_height) = logical_window_dimensions(&window)?;
 
     let active_tab = state
@@ -1307,7 +1332,6 @@ fn sync_active_webview_bounds(
     )?;
 
     if is_internal {
-        update_gemini_webview_bounds(&app, gemini_open, window_width, window_height);
         raise_active_webview(&app, &state)?;
         return raise_gemini_webview(&app, &state, &window);
     }
@@ -1500,7 +1524,6 @@ pub fn run() {
             win_minimize,
             win_toggle_maximize,
             win_close,
-            toggle_gemini_panel,
             reload_gemini_panel,
             get_shields_status,
             toggle_site_shields,
@@ -1510,7 +1533,9 @@ pub fn run() {
             check_network_request,
             record_blocked_request,
             export_all_cookies,
-            import_all_cookies
+            import_all_cookies,
+            detect_installed_browsers,
+            import_browser_data
         ])
         .setup(|app| {
             let window = app
