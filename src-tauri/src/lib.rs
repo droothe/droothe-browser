@@ -299,23 +299,11 @@ fn set_gemini_panel_visible(
     if app.get_webview("gemini-sidebar").is_none() {
         let url = Url::parse(GEMINI_URL)
             .map_err(|error| format!("Gemini address is invalid: {error}"))?;
-        let shortcut_script = r#"(() => {
-  document.addEventListener("keydown", (event) => {
-    if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.key.toLowerCase() !== "g") return;
-    event.preventDefault();
-    event.stopPropagation();
-    const invoke = window.__TAURI_INTERNALS__?.invoke;
-    if (typeof invoke === "function") {
-      void invoke("dispatch_browser_shortcut", { tabId: "", shortcut: "toggle-gemini" })
-        .catch((error) => console.error("Browser shortcut failed:", error));
-    }
-  }, true);
-})();"#;
         window
             .add_child(
                 WebviewBuilder::new("gemini-sidebar", WebviewUrl::External(url))
                     .background_color(Color(11, 15, 25, 255))
-                    .initialization_script(shortcut_script)
+                    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
                     .on_page_load(|_, payload| {
                         let event = match payload.event() {
                             PageLoadEvent::Started => "started",
