@@ -395,6 +395,12 @@ function App() {
     }
   }
 
+  function switchAiProvider() {
+    const currentIndex = AI_PROVIDERS.findIndex((p) => p.id === aiProviderId);
+    const next = AI_PROVIDERS[(currentIndex + 1) % AI_PROVIDERS.length];
+    void selectAiProvider(next);
+  }
+
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--bg-shell)] text-[var(--text-primary)]">
       <header className="flex h-[84px] w-full shrink-0 flex-col overflow-hidden">
@@ -432,7 +438,7 @@ function App() {
         {isGeminiOpen && (
           <AiSidebarHeader
             activeProviderId={aiProviderId}
-            onSelectProvider={(provider) => void selectAiProvider(provider)}
+            onSwitchProvider={switchAiProvider}
             onReload={() => void reloadGemini()}
             onClose={() => setIsGeminiOpen(false)}
           />
