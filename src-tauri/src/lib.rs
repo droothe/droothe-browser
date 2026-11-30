@@ -11,6 +11,7 @@ use tauri::{
 use url::Url;
 
 const TOOLBAR_HEIGHT: f64 = 84.0;
+const AI_HEADER_HEIGHT: f64 = 40.0;
 const SCRATCHPAD_WIDTH: f64 = 360.0;
 const GEMINI_PANEL_WIDTH: f64 = 360.0;
 const GEMINI_URL: &str = "https://gemini.google.com";
@@ -159,7 +160,11 @@ fn shell_webview_height(state: &BrowserState, window: &Window) -> Result<f64, St
         .scratchpad_open
         .lock()
         .map_err(|_| "Scratchpad durumu kullanılamıyor.".to_string())?;
-    Ok(if scratchpad_open {
+    let gemini_open = *state
+        .gemini_open
+        .lock()
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())?;
+    Ok(if scratchpad_open || gemini_open {
         window_height
     } else {
         TOOLBAR_HEIGHT
@@ -170,13 +175,14 @@ fn sync_main_webview_geometry(
     app: &AppHandle,
     is_internal: bool,
     scratchpad_open: bool,
+    gemini_open: bool,
     window_width: f64,
     window_height: f64,
 ) -> Result<(), String> {
     let Some(main_webview) = app.get_webview("main") else {
         return Ok(());
     };
-    let main_height = if is_internal || scratchpad_open {
+    let main_height = if is_internal || scratchpad_open || gemini_open {
         window_height
     } else {
         TOOLBAR_HEIGHT
@@ -204,10 +210,11 @@ fn update_gemini_webview_bounds(
             .map_err(|error| format!("Gemini panel could not be hidden: {error}"));
     }
 
+    let top = TOOLBAR_HEIGHT + AI_HEADER_HEIGHT;
     let width = window_width.min(GEMINI_PANEL_WIDTH).max(1.0);
-    let height = (window_height - TOOLBAR_HEIGHT).max(1.0);
+    let height = (window_height - top).max(1.0);
     if let Err(error) = webview
-        .set_position(LogicalPosition::new(0.0, TOOLBAR_HEIGHT))
+        .set_position(LogicalPosition::new(0.0, top))
         .and_then(|_| webview.set_size(LogicalSize::new(width, height)))
         .and_then(|_| webview.show())
     {
@@ -260,7 +267,6 @@ fn raise_gemini_webview(
     if open {
         let (window_width, window_height) = logical_window_dimensions(window)?;
         update_gemini_webview_bounds(app, true, window_width, window_height)?;
-        raise_webview(app, "gemini-sidebar")?;
     }
     Ok(())
 }
@@ -286,8 +292,9 @@ fn set_gemini_panel_visible(
     }
 
     let (window_width, window_height) = logical_window_dimensions(window)?;
+    let top = TOOLBAR_HEIGHT + AI_HEADER_HEIGHT;
     let width = window_width.min(GEMINI_PANEL_WIDTH).max(1.0);
-    let height = (window_height - TOOLBAR_HEIGHT).max(1.0);
+    let height = (window_height - top).max(1.0);
 
     if app.get_webview("gemini-sidebar").is_none() {
         let url = Url::parse(GEMINI_URL)
@@ -316,7 +323,7 @@ fn set_gemini_panel_visible(
                         };
                         eprintln!("Gemini page load {event}: {}", payload.url());
                     }),
-                LogicalPosition::new(0.0, TOOLBAR_HEIGHT),
+                LogicalPosition::new(0.0, top),
                 LogicalSize::new(width, height),
             )
             .map_err(|error| format!("Gemini WebView could not be created: {error}"))?;
@@ -326,7 +333,7 @@ fn set_gemini_panel_visible(
         .get_webview("gemini-sidebar")
         .ok_or_else(|| "Gemini WebView could not be found.".to_string())?;
     webview
-        .set_position(LogicalPosition::new(0.0, TOOLBAR_HEIGHT))
+        .set_position(LogicalPosition::new(0.0, top))
         .and_then(|_| webview.set_size(LogicalSize::new(width, height)))
         .and_then(|_| webview.show())
         .map_err(|error| format!("Gemini panel could not be shown: {error}"))?;
@@ -1174,6 +1181,17 @@ fn reload_gemini_panel(app: AppHandle) -> Result<(), String> {
         .map_err(|error| format!("Gemini panel could not be reloaded: {error}"))
 }
 
+#[tauri::command]
+fn navigate_ai_panel(app: AppHandle, url: String) -> Result<(), String> {
+    let parsed = parse_web_url(&url)?;
+    let webview = app
+        .get_webview("gemini-sidebar")
+        .ok_or_else(|| "AI paneli henüz açılmadı.".to_string())?;
+    webview
+        .navigate(parsed)
+        .map_err(|error| format!("AI paneli yönlendirilemedi: {error}"))
+}
+
 fn show_internal_tab(
     app: &AppHandle,
     window: &Window,
@@ -1204,8 +1222,12 @@ fn show_internal_tab(
         .scratchpad_open
         .lock()
         .map_err(|_| "Scratchpad durumu kullanılamıyor.".to_string())?;
+    let gemini_open = *state
+        .gemini_open
+        .lock()
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())?;
 
-    sync_main_webview_geometry(app, true, scratchpad_open, width, height)?;
+    sync_main_webview_geometry(app, true, scratchpad_open, gemini_open, width, height)?;
     set_active_tab(state, tab_id.to_string(), true)?;
     raise_active_webview(app, state)?;
     raise_gemini_webview(app, state, window)
@@ -1238,6 +1260,7 @@ fn update_webview_bounds(
         app,
         is_internal,
         scratchpad_open,
+        gemini_open,
         window_width,
         window_height,
     );
@@ -1327,6 +1350,7 @@ fn sync_active_webview_bounds(
         &app,
         is_internal,
         scratchpad_open,
+        gemini_open,
         window_width,
         window_height,
     )?;
@@ -1525,6 +1549,7 @@ pub fn run() {
             win_toggle_maximize,
             win_close,
             reload_gemini_panel,
+            navigate_ai_panel,
             get_shields_status,
             toggle_site_shields,
             get_cosmetic_resources,

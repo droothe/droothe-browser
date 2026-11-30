@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import AiSidebarHeader, { AI_PROVIDERS, AiProvider } from "./components/AiSidebarHeader";
 import ImportBrowserModal from "./components/ImportBrowserModal";
 import NewTabView from "./components/NewTabView";
 import NavigationBar from "./components/NavigationBar";
@@ -38,6 +39,7 @@ function App() {
   const [isScratchpadOpen, setIsScratchpadOpen] = useState(false);
   const [isScratchpadMounted, setIsScratchpadMounted] = useState(false);
   const [isGeminiOpen, setIsGeminiOpen] = useState(false);
+  const [aiProviderId, setAiProviderId] = useState<string>(AI_PROVIDERS[0].id);
   const [isVaultOpen, setIsVaultOpen] = useState(false);
   const [isImportOpen, setIsImportOpen] = useState(false);
   const nextId = useRef(1);
@@ -339,13 +341,14 @@ function App() {
           const leftOffset = isGeminiOpen ? GEMINI_PANEL_WIDTH : 0;
           const rightOffset = isScratchpadOpen ? SCRATCHPAD_WIDTH : 0;
           const width = Math.max(200, viewportWidth - leftOffset - rightOffset);
+          const effectiveGeminiOpen = isGeminiOpen && !isVaultOpen && !isImportOpen;
           await invoke("sync_active_webview_bounds", {
             x: leftOffset,
             y: 84,
             width,
             height,
             scratchpadOpen: isScratchpadOpen,
-            geminiOpen: isGeminiOpen,
+            geminiOpen: effectiveGeminiOpen,
           });
         })
         .catch((reason) => {
@@ -373,11 +376,20 @@ function App() {
       unlistenResize?.();
       observer.disconnect();
     };
-  }, [activeId, isScratchpadOpen, isGeminiOpen]);
+  }, [activeId, isScratchpadOpen, isGeminiOpen, isVaultOpen, isImportOpen]);
 
   async function reloadGemini() {
     try {
       await invoke("reload_gemini_panel");
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function selectAiProvider(provider: AiProvider) {
+    setAiProviderId(provider.id);
+    try {
+      await invoke("navigate_ai_panel", { url: provider.url });
     } catch (reason) {
       setError(String(reason));
     }
@@ -417,6 +429,14 @@ function App() {
         {activeTab && <span className="sr-only">{activeTab.title}</span>}
       </header>
       <div ref={viewportRef} className="relative min-h-0 flex-1 overflow-hidden">
+        {isGeminiOpen && (
+          <AiSidebarHeader
+            activeProviderId={aiProviderId}
+            onSelectProvider={(provider) => void selectAiProvider(provider)}
+            onReload={() => void reloadGemini()}
+            onClose={() => setIsGeminiOpen(false)}
+          />
+        )}
         <button
           type="button"
           onClick={() => setIsVaultOpen(true)}
