@@ -2,7 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import AiAssistantPanel from "./components/AiAssistantPanel";
 import ImportBrowserModal from "./components/ImportBrowserModal";
 import NewTabView from "./components/NewTabView";
 import NavigationBar from "./components/NavigationBar";
@@ -22,7 +21,7 @@ type TabNavigationUpdate = { tabId: string; url: string };
 type BrowserShortcut = { tabId: string; shortcut: string };
 type SavedPage = { title: string; url: string };
 const SCRATCHPAD_WIDTH = 360;
-const AI_PANEL_WIDTH = 360;
+const GEMINI_PANEL_WIDTH = 360;
 const HISTORY_STORAGE_KEY = "droothe_browser_history";
 const BOOKMARKS_STORAGE_KEY = "droothe_browser_bookmarks";
 type ShortcutActions = {
@@ -45,7 +44,7 @@ function App() {
   const [loadingByTab, setLoadingByTab] = useState<Record<string, boolean>>({});
   const [isScratchpadOpen, setIsScratchpadOpen] = useState(false);
   const [isScratchpadMounted, setIsScratchpadMounted] = useState(false);
-  const [isAiAssistantOpen, setIsAiAssistantOpen] = useState(false);
+  const [isGeminiPanelOpen, setIsGeminiPanelOpen] = useState(false);
   const [isVaultOpen, setIsVaultOpen] = useState(false);
   const [isImportOpen, setIsImportOpen] = useState(false);
   const [historyPages, setHistoryPages] = useState<SavedPage[]>([]);
@@ -66,7 +65,8 @@ function App() {
   const activeTab = tabs.find((tab) => tab.id === activeId);
   const activeIsNewTab = Boolean(activeTab && isNewTabUrl(activeTab.url));
   const activeLoading = activeId ? Boolean(loadingByTab[activeId]) : false;
-  const isRightPanelOpen = isAiAssistantOpen || isHistoryOpen || isBookmarksOpen;
+  const isRightPanelOpen = isHistoryOpen || isBookmarksOpen;
+  const geminiPanelOpen = isGeminiPanelOpen && !isVaultOpen && !isImportOpen;
 
   const handleError = useCallback((message: string) => setError(message), []);
 
@@ -220,7 +220,7 @@ function App() {
 
   function bookmarkCurrentPage() {
     if (!activeTab || isNewTabUrl(activeTab.url)) return;
-    setIsAiAssistantOpen(false);
+    setIsGeminiPanelOpen(false);
     setIsScratchpadOpen(false);
     setIsHistoryOpen(false);
     setIsBookmarksOpen(true);
@@ -287,7 +287,7 @@ function App() {
           void invoke("new_browser_window").catch((reason) => setError(String(reason)));
           break;
         case "history":
-          setIsAiAssistantOpen(false);
+          setIsGeminiPanelOpen(false);
           setIsScratchpadOpen(false);
           setIsBookmarksOpen(false);
           setIsHistoryOpen(true);
@@ -327,10 +327,10 @@ function App() {
         case "toggle-scratchpad":
           setIsScratchpadOpen((open) => !open);
           break;
-        case "toggle-assistant":
+        case "toggle-gemini-panel":
           setIsHistoryOpen(false);
           setIsBookmarksOpen(false);
-          setIsAiAssistantOpen((open) => !open);
+          setIsGeminiPanelOpen((open) => !open);
           break;
         case "next-tab":
         case "previous-tab": {
@@ -357,7 +357,7 @@ function App() {
       let shortcut: string | undefined;
 
       if (modifier && event.shiftKey && key === "t") shortcut = "restore-tab";
-      else if (modifier && event.shiftKey && key === "a") shortcut = "toggle-assistant";
+      else if (event.altKey && !modifier && !event.shiftKey && key === "g") shortcut = "toggle-gemini-panel";
       else if (modifier && event.shiftKey && key === "r") shortcut = "hard-reload";
       else if (modifier && event.shiftKey && key === "i") shortcut = "devtools";
       else if (modifier && !event.shiftKey && key === "t") shortcut = "new-tab";
@@ -504,18 +504,20 @@ function App() {
           if (cancelled) return;
           const viewportWidth = rect.width > 0 ? rect.width : innerSize.width / scaleFactor;
           const height = Math.max(1, innerSize.height / scaleFactor - 84);
-          const assistantOpen = isRightPanelOpen && !isVaultOpen && !isImportOpen;
+          const rightPanelOpen = isRightPanelOpen && !isVaultOpen && !isImportOpen;
+          const leftOffset = geminiPanelOpen ? GEMINI_PANEL_WIDTH : 0;
           const rightOffset =
             (isScratchpadOpen ? SCRATCHPAD_WIDTH : 0) +
-            (assistantOpen ? AI_PANEL_WIDTH : 0);
-          const width = Math.max(200, viewportWidth - rightOffset);
+            (rightPanelOpen ? GEMINI_PANEL_WIDTH : 0);
+          const width = Math.max(200, viewportWidth - leftOffset - rightOffset);
           await invoke("sync_active_webview_bounds", {
-            x: 0,
+            x: leftOffset,
             y: 84,
             width,
             height,
             scratchpadOpen: isScratchpadOpen,
-            assistantOpen,
+            geminiPanelOpen,
+            rightPanelOpen,
           });
         })
         .catch((reason) => {
@@ -543,7 +545,7 @@ function App() {
       unlistenResize?.();
       observer.disconnect();
     };
-  }, [activeId, isScratchpadOpen, isRightPanelOpen, isVaultOpen, isImportOpen]);
+  }, [activeId, isScratchpadOpen, isRightPanelOpen, geminiPanelOpen, isVaultOpen, isImportOpen]);
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--bg-shell)] text-[var(--text-primary)]">
@@ -564,20 +566,20 @@ function App() {
           isNewTab={activeIsNewTab}
           loading={activeLoading}
           scratchpadOpen={isScratchpadOpen}
-          assistantOpen={isAiAssistantOpen && !isVaultOpen && !isImportOpen}
+          geminiPanelOpen={geminiPanelOpen}
           error={error}
           onAddressChange={setAddress}
           onSubmit={navigate}
           onHistoryAction={(action) => void runHistoryAction(action)}
           onToggleScratchpad={() => setIsScratchpadOpen((open) => !open)}
-          onToggleAssistant={() => {
+          onToggleGeminiPanel={() => {
             setIsHistoryOpen(false);
             setIsBookmarksOpen(false);
-            setIsAiAssistantOpen((open) => !open);
+            setIsGeminiPanelOpen((open) => !open);
           }}
           onOpenVault={() => setIsVaultOpen(true)}
           onOpenBookmarks={() => {
-            setIsAiAssistantOpen(false);
+            setIsGeminiPanelOpen(false);
             setIsScratchpadOpen(false);
             setIsHistoryOpen(false);
             setIsBookmarksOpen(true);
@@ -588,11 +590,6 @@ function App() {
         {activeTab && <span className="sr-only">{activeTab.title}</span>}
       </header>
       <div ref={viewportRef} className="relative min-h-0 flex-1 overflow-hidden">
-        <AiAssistantPanel
-          open={isAiAssistantOpen && !isVaultOpen && !isImportOpen}
-          activeTabId={activeId}
-          onClose={() => setIsAiAssistantOpen(false)}
-        />
         <button
           type="button"
           onClick={() => setIsVaultOpen(true)}
@@ -605,9 +602,11 @@ function App() {
             className="h-full min-w-0"
             style={{
               boxSizing: "border-box",
+              marginLeft: geminiPanelOpen ? GEMINI_PANEL_WIDTH : 0,
               width: `max(0px, calc(100% - ${
                 (isScratchpadOpen ? SCRATCHPAD_WIDTH : 0) +
-                (isRightPanelOpen && !isVaultOpen && !isImportOpen ? AI_PANEL_WIDTH : 0)
+                (geminiPanelOpen ? GEMINI_PANEL_WIDTH : 0) +
+                (isRightPanelOpen && !isVaultOpen && !isImportOpen ? GEMINI_PANEL_WIDTH : 0)
               }px))`,
             }}
           >
@@ -618,7 +617,7 @@ function App() {
       {isScratchpadMounted && (
         <ScratchpadDrawer
           open={isScratchpadOpen}
-          rightOffset={isAiAssistantOpen && !isVaultOpen && !isImportOpen ? AI_PANEL_WIDTH : 0}
+          rightOffset={isRightPanelOpen && !isVaultOpen && !isImportOpen ? GEMINI_PANEL_WIDTH : 0}
           currentPage={activeTab ? { title: activeTab.title, url: activeTab.url } : null}
           onClose={() => setIsScratchpadOpen(false)}
           onError={handleError}
