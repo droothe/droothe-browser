@@ -1,6 +1,7 @@
 import {
   ArrowLeft,
   ArrowRight,
+  Bookmark,
   Download,
   Info,
   KeyRound,
@@ -23,15 +24,15 @@ type NavigationBarProps = {
   isNewTab: boolean;
   loading: boolean;
   scratchpadOpen: boolean;
-  geminiOpen: boolean;
+  assistantOpen: boolean;
   error: string;
   onAddressChange: (value: string) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onHistoryAction: (action: "goBack" | "goForward" | "reload" | "stop") => void;
   onToggleScratchpad: () => void;
-  onToggleGemini: () => void;
-  onReloadGemini: () => void;
+  onToggleAssistant: () => void;
   onOpenVault: () => void;
+  onOpenBookmarks: () => void;
   onOpenImport: () => void;
   onError: (message: string) => void;
 };
@@ -69,15 +70,15 @@ export default function NavigationBar({
   isNewTab,
   loading,
   scratchpadOpen,
-  geminiOpen,
+  assistantOpen,
   error,
   onAddressChange,
   onSubmit,
   onHistoryAction,
   onToggleScratchpad,
-  onToggleGemini,
-  onReloadGemini,
+  onToggleAssistant,
   onOpenVault,
+  onOpenBookmarks,
   onOpenImport,
   onError,
 }: NavigationBarProps) {
@@ -148,6 +149,15 @@ export default function NavigationBar({
               />
               <button
                 type="button"
+                aria-label="Bookmarks"
+                title="Bookmarks"
+                onClick={onOpenBookmarks}
+                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-secondary)]"
+              >
+                <Bookmark size={14} />
+              </button>
+              <button
+                type="button"
                 aria-label="Droothe Vault"
                 title="Droothe Vault"
                 onClick={onOpenVault}
@@ -174,19 +184,14 @@ export default function NavigationBar({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {geminiOpen && (
-            <ToolbarButton label="Reload Gemini" onClick={onReloadGemini}>
-              <RotateCw size={15} />
-            </ToolbarButton>
-          )}
           <button
             type="button"
-            aria-label="Toggle Gemini AI panel"
-            title="Gemini AI (Alt+G)"
-            aria-pressed={geminiOpen}
-            onClick={onToggleGemini}
+            aria-label="Toggle AI Assistant"
+            title="AI Assistant (Ctrl+Shift+A)"
+            aria-pressed={assistantOpen}
+            onClick={onToggleAssistant}
             className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors duration-150 hover:bg-[var(--bg-hover)] ${
-              geminiOpen
+              assistantOpen
                 ? "border-r border-[var(--border-subtle)] text-[var(--accent-primary)]"
                 : "text-[var(--text-secondary)] hover:text-[var(--accent-secondary)]"
             }`}

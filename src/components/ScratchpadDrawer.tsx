@@ -30,6 +30,7 @@ type SaveStatus = "saving" | "saved" | "error";
 
 type ScratchpadDrawerProps = {
   open: boolean;
+  rightOffset?: number;
   currentPage: { title: string; url: string } | null;
   onClose: () => void;
   onError: (message: string) => void;
@@ -47,6 +48,7 @@ function isScene(value: unknown): value is ScratchpadScene {
 
 export default function ScratchpadDrawer({
   open,
+  rightOffset = 0,
   currentPage,
   onClose,
   onError,
@@ -265,7 +267,8 @@ export default function ScratchpadDrawer({
   return (
     <aside
       aria-label="Hibrit Scratchpad"
-      className={`absolute bottom-0 right-0 top-[84px] z-30 flex w-[360px] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl ${
+      style={{ right: rightOffset }}
+      className={`absolute bottom-0 top-[84px] z-30 flex w-[360px] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl ${
         open ? "scratchpad-drawer--enter" : "scratchpad-drawer--exit"
       }`}
     >
