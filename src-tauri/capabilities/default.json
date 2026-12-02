@@ -3,7 +3,7 @@
   "identifier": "default",
   "description": "Droothe Browser ana arayüzü ve web sekmeleri için yetkiler.",
   "windows": ["main"],
-  "webviews": ["main", "tab-*", "gemini-sidebar"],
+  "webviews": ["main", "tab-*"],
   "permissions": [
     "core:default",
     "core:webview:allow-create-webview",
