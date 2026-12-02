@@ -22,13 +22,13 @@ const DEFAULT_SETTINGS: AssistantSettings = {
 const PROVIDERS: { id: ProviderId; label: string; model: string }[] = [
   { id: "openai", label: "OpenAI", model: "gpt-4o-mini" },
   { id: "anthropic", label: "Anthropic", model: "claude-sonnet-4-5" },
-  { id: "gemini", label: "Gemini", model: "gemini-2.5-flash" },
+  { id: "gemini", label: "Gemini", model: "gemini-3.8-flash" },
   { id: "ollama", label: "Ollama (local)", model: "llama3.2" },
 ];
 const MODEL_OPTIONS: Record<ProviderId, string[]> = {
   openai: ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1"],
   anthropic: ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-1"],
-  gemini: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+  gemini: ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
   ollama: ["llama3.2", "qwen2.5", "mistral", "deepseek-r1"],
 };
 

@@ -3,7 +3,11 @@ mod shields;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{sync::Mutex, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::Mutex,
+    time::Duration,
+};
 use tauri::{
     webview::{DownloadEvent, PageLoadEvent, WebviewBuilder},
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize, State, WebviewUrl,
@@ -1190,7 +1194,7 @@ fn validate_ai_model(model: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn send_ai_request(
+async fn send_ai_request(
     provider_id: &str,
     model: &str,
     endpoint: &str,
@@ -1210,11 +1214,13 @@ fn send_ai_request(
     if provider_id != "ollama" && api_key.as_deref().unwrap_or("").is_empty() {
         return Err("Save an API key in AI Assistant settings before sending a message.".into());
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(120))
-        .timeout_write(Duration::from_secs(30))
-        .build();
+    let client = reqwest::Client::builder()
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| format!("Could not create AI provider client: {error}"))?;
     let message_values = messages
         .iter()
         .map(|message| json!({"role": message.role, "content": message.content}))
@@ -1284,28 +1290,30 @@ fn send_ai_request(
         _ => return Err("Unsupported AI provider.".into()),
     };
 
-    let mut request = agent.post(&url).set("Content-Type", "application/json");
+    let mut request = client.post(&url).json(&body);
     if let Some(auth) = auth_header.as_deref() {
         request = if provider_id == "anthropic" {
             request
-                .set("x-api-key", auth)
-                .set("anthropic-version", "2023-06-01")
+                .header("x-api-key", auth)
+                .header("anthropic-version", "2023-06-01")
         } else {
-            request.set("Authorization", auth)
+            request.header("Authorization", auth)
         };
     }
     let response = request
-        .send_string(&body.to_string())
-        .map_err(|error| match error {
-            ureq::Error::Status(status, response) => {
-                let response_text = response.into_string().unwrap_or_default();
-                format!("AI provider returned HTTP {status}: {response_text}")
-            }
-            ureq::Error::Transport(error) => format!("AI provider request failed: {error}"),
-        })?;
+        .send()
+        .await
+        .map_err(|error| format!("AI provider request failed: {error}"))?;
+    let status = response.status();
     let response_text = response
-        .into_string()
+        .text()
+        .await
         .map_err(|error| format!("Could not read AI provider response: {error}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "AI provider returned HTTP {status}: {response_text}"
+        ));
+    }
     let response: Value = serde_json::from_str(&response_text)
         .map_err(|error| format!("AI provider returned invalid JSON: {error}"))?;
 
@@ -1343,7 +1351,7 @@ fn send_ai_request(
 }
 
 #[tauri::command]
-fn chat_with_ai(
+async fn chat_with_ai(
     webview: tauri::Webview,
     provider_id: String,
     model: String,
@@ -1351,7 +1359,7 @@ fn chat_with_ai(
     messages: Vec<AiMessage>,
 ) -> Result<String, String> {
     require_main_webview(&webview)?;
-    send_ai_request(&provider_id, &model, &endpoint, &messages)
+    send_ai_request(&provider_id, &model, &endpoint, &messages).await
 }
 
 #[tauri::command]
