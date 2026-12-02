@@ -2,12 +2,7 @@ mod importer;
 mod shields;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    sync::Mutex,
-    time::Duration,
-};
+use std::sync::Mutex;
 use tauri::{
     webview::{DownloadEvent, PageLoadEvent, WebviewBuilder},
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize, State, WebviewUrl,
@@ -17,10 +12,8 @@ use url::Url;
 
 const TOOLBAR_HEIGHT: f64 = 84.0;
 const SCRATCHPAD_WIDTH: f64 = 360.0;
-const AI_PANEL_WIDTH: f64 = 360.0;
-const AI_CREDENTIAL_SERVICE: &str = "com.droothe.browser.ai";
-const GEMINI_PRIMARY_MODEL: &str = "gemini-3.8-flash";
-const GEMINI_FALLBACK_MODEL: &str = "gemini-3.5-flash-lite";
+const GEMINI_PANEL_WIDTH: f64 = 360.0;
+const GEMINI_PANEL_LABEL: &str = "gemini-panel";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,7 +33,8 @@ struct BrowserState {
     active_tab: Mutex<Option<String>>,
     internal_tab: Mutex<Option<String>>,
     scratchpad_open: Mutex<bool>,
-    assistant_open: Mutex<bool>,
+    gemini_panel_open: Mutex<bool>,
+    right_panel_open: Mutex<bool>,
     devtools_open: Mutex<bool>,
 }
 
@@ -63,20 +57,6 @@ struct TabNavigation {
 struct BrowserShortcutEvent {
     tab_id: String,
     shortcut: String,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AiMessage {
-    role: String,
-    content: String,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PageContextResult {
-    request_id: String,
-    text: String,
 }
 
 fn tab_label(tab_id: &str) -> Result<String, String> {
@@ -137,7 +117,7 @@ fn set_active_tab(state: &BrowserState, tab_id: String, is_internal: bool) -> Re
     Ok(())
 }
 
-fn active_webview_layout(state: &BrowserState) -> (Option<String>, bool, bool, bool) {
+fn active_webview_layout(state: &BrowserState) -> (Option<String>, bool, bool, bool, bool) {
     let active_tab = state
         .active_tab
         .lock()
@@ -148,8 +128,13 @@ fn active_webview_layout(state: &BrowserState) -> (Option<String>, bool, bool, b
         .lock()
         .map(|tab| tab.clone())
         .unwrap_or(None);
-    let assistant_open = state
-        .assistant_open
+    let gemini_panel_open = state
+        .gemini_panel_open
+        .lock()
+        .map(|open| *open)
+        .unwrap_or(false);
+    let right_panel_open = state
+        .right_panel_open
         .lock()
         .map(|open| *open)
         .unwrap_or(false);
@@ -159,7 +144,13 @@ fn active_webview_layout(state: &BrowserState) -> (Option<String>, bool, bool, b
         .map(|open| *open)
         .unwrap_or(false);
     let is_internal = active_tab.is_some() && active_tab == internal_tab;
-    (active_tab, is_internal, scratchpad_open, assistant_open)
+    (
+        active_tab,
+        is_internal,
+        scratchpad_open,
+        gemini_panel_open,
+        right_panel_open,
+    )
 }
 
 fn child_webview_dimensions(
@@ -167,23 +158,36 @@ fn child_webview_dimensions(
     window: &Window,
 ) -> Result<(f64, f64, f64), String> {
     let (window_width, window_height) = logical_window_dimensions(window)?;
-    let assistant_open = *state
-        .assistant_open
+    let gemini_panel_open = *state
+        .gemini_panel_open
         .lock()
-        .map_err(|_| "AI assistant panel state is unavailable.".to_string())?;
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())?;
+    let right_panel_open = *state
+        .right_panel_open
+        .lock()
+        .map_err(|_| "Right panel state is unavailable.".to_string())?;
     let scratchpad_open = *state
         .scratchpad_open
         .lock()
         .map_err(|_| "Scratchpad durumu kullanılamıyor.".to_string())?;
-    let assistant_offset = if assistant_open { AI_PANEL_WIDTH } else { 0.0 };
+    let x = if gemini_panel_open {
+        GEMINI_PANEL_WIDTH
+    } else {
+        0.0
+    };
     let scratchpad_offset = if scratchpad_open {
         SCRATCHPAD_WIDTH
     } else {
         0.0
     };
-    let width = (window_width - assistant_offset - scratchpad_offset).max(200.0);
+    let right_panel_offset = if right_panel_open {
+        GEMINI_PANEL_WIDTH
+    } else {
+        0.0
+    };
+    let width = (window_width - x - scratchpad_offset - right_panel_offset).max(200.0);
     let height = (window_height - TOOLBAR_HEIGHT).max(1.0);
-    Ok((0.0, width, height))
+    Ok((x, width, height))
 }
 
 fn shell_webview_height(state: &BrowserState, window: &Window) -> Result<f64, String> {
@@ -192,29 +196,36 @@ fn shell_webview_height(state: &BrowserState, window: &Window) -> Result<f64, St
         .scratchpad_open
         .lock()
         .map_err(|_| "Scratchpad durumu kullanılamıyor.".to_string())?;
-    let assistant_open = *state
-        .assistant_open
+    let gemini_panel_open = *state
+        .gemini_panel_open
         .lock()
-        .map_err(|_| "AI assistant panel state is unavailable.".to_string())?;
-    Ok(if scratchpad_open || assistant_open {
-        window_height
-    } else {
-        TOOLBAR_HEIGHT
-    })
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())?;
+    let right_panel_open = *state
+        .right_panel_open
+        .lock()
+        .map_err(|_| "Right panel state is unavailable.".to_string())?;
+    Ok(
+        if scratchpad_open || gemini_panel_open || right_panel_open {
+            window_height
+        } else {
+            TOOLBAR_HEIGHT
+        },
+    )
 }
 
 fn sync_main_webview_geometry(
     app: &AppHandle,
     is_internal: bool,
     scratchpad_open: bool,
-    assistant_open: bool,
+    gemini_panel_open: bool,
+    right_panel_open: bool,
     window_width: f64,
     window_height: f64,
 ) -> Result<(), String> {
     let Some(main_webview) = app.get_webview("main") else {
         return Ok(());
     };
-    let main_height = if is_internal || scratchpad_open || assistant_open {
+    let main_height = if is_internal || scratchpad_open || gemini_panel_open || right_panel_open {
         window_height
     } else {
         TOOLBAR_HEIGHT
@@ -225,6 +236,91 @@ fn sync_main_webview_geometry(
         .and_then(|_| main_webview.set_size(LogicalSize::new(window_width, main_height)))
         .and_then(|_| main_webview.show())
         .map_err(|error| format!("Ana arayüz bounds güncellenemedi: {error}"))
+}
+
+fn sync_gemini_panel_webview(
+    app: &AppHandle,
+    window: &Window,
+    open: bool,
+    focus: bool,
+) -> Result<(), String> {
+    let (window_width, window_height) = logical_window_dimensions(window)?;
+    let position = LogicalPosition::new(0.0, TOOLBAR_HEIGHT);
+    let size = LogicalSize::new(
+        GEMINI_PANEL_WIDTH.min(window_width),
+        (window_height - TOOLBAR_HEIGHT).max(1.0),
+    );
+
+    if let Some(webview) = app.get_webview(GEMINI_PANEL_LABEL) {
+        update_gemini_panel_bounds(app, open, window_width, window_height)?;
+        if focus {
+            webview
+                .set_focus()
+                .map_err(|error| format!("Gemini side panel could not be focused: {error}"))?;
+        }
+        return Ok(());
+    }
+
+    if !open {
+        return Ok(());
+    }
+
+    let url = Url::parse("https://gemini.google.com/")
+        .map_err(|error| format!("Invalid Gemini URL: {error}"))?;
+    let shortcut_script = r#"document.addEventListener("keydown", (event) => {
+  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.key.toLowerCase() !== "g") return;
+  event.preventDefault();
+  event.stopPropagation();
+  const invoke = window.__TAURI_INTERNALS__?.invoke;
+  if (typeof invoke === "function") {
+    void invoke("dispatch_browser_shortcut", { tabId: "", shortcut: "toggle-gemini-panel" })
+      .catch((error) => console.error("Gemini panel shortcut failed:", error));
+  }
+}, true);"#;
+    // Keep Tauri's default WebView2 profile so Gemini shares cookies with browser tabs.
+    window
+        .add_child(
+            WebviewBuilder::new(GEMINI_PANEL_LABEL, WebviewUrl::External(url))
+                .initialization_script(shortcut_script),
+            position,
+            size,
+        )
+        .map_err(|error| format!("Gemini side panel could not be created: {error}"))?;
+
+    if focus {
+        app.get_webview(GEMINI_PANEL_LABEL)
+            .ok_or_else(|| "Gemini side panel webview was not created.".to_string())?
+            .set_focus()
+            .map_err(|error| format!("Gemini side panel could not be focused: {error}"))?;
+    }
+    Ok(())
+}
+
+fn update_gemini_panel_bounds(
+    app: &AppHandle,
+    open: bool,
+    window_width: f64,
+    window_height: f64,
+) -> Result<(), String> {
+    let Some(webview) = app.get_webview(GEMINI_PANEL_LABEL) else {
+        return Ok(());
+    };
+    if !open {
+        return webview
+            .hide()
+            .map_err(|error| format!("Gemini side panel could not be hidden: {error}"));
+    }
+
+    webview
+        .set_position(LogicalPosition::new(0.0, TOOLBAR_HEIGHT))
+        .and_then(|_| {
+            webview.set_size(LogicalSize::new(
+                GEMINI_PANEL_WIDTH.min(window_width),
+                (window_height - TOOLBAR_HEIGHT).max(1.0),
+            ))
+        })
+        .and_then(|_| webview.show())
+        .map_err(|error| format!("Gemini side panel bounds could not be updated: {error}"))
 }
 
 fn raise_webview(app: &AppHandle, label: &str) -> Result<(), String> {
@@ -285,7 +381,7 @@ fn create_tab_webview(
       && target.closest('input, textarea, select, [contenteditable="true"]') !== null;
     let shortcut;
     if (modifier && event.shiftKey && key === "t") shortcut = "restore-tab";
-    else if (modifier && event.shiftKey && key === "a") shortcut = "toggle-assistant";
+    else if (event.altKey && !modifier && !event.shiftKey && key === "g") shortcut = "toggle-gemini-panel";
     else if (modifier && event.shiftKey && key === "r") shortcut = "hard-reload";
     else if (modifier && event.shiftKey && key === "i") shortcut = "devtools";
     else if (modifier && !event.shiftKey && key === "t") shortcut = "new-tab";
@@ -1079,7 +1175,7 @@ fn dispatch_browser_shortcut(
             | "fullscreen"
             | "devtools"
             | "toggle-scratchpad"
-            | "toggle-assistant"
+            | "toggle-gemini-panel"
             | "next-tab"
             | "previous-tab"
             | "tab-1"
@@ -1101,17 +1197,17 @@ fn dispatch_browser_shortcut(
         .lock()
         .map_err(|_| "Sekme durumu kullanılamıyor.".to_string())?
         .clone();
-    if shortcut != "toggle-assistant" && active_tab.as_deref() != Some(tab_id.as_str()) {
+    if shortcut != "toggle-gemini-panel" && active_tab.as_deref() != Some(tab_id.as_str()) {
         return Ok(());
     }
-    let tab_id = if shortcut == "toggle-assistant" {
+    let tab_id = if shortcut == "toggle-gemini-panel" {
         active_tab.unwrap_or_default()
     } else {
         tab_id
     };
     if matches!(
         shortcut.as_str(),
-        "focus-address" | "find" | "toggle-assistant"
+        "focus-address" | "find" | "toggle-gemini-panel"
     ) {
         if let Some(main_webview) = app.get_webview("main") {
             main_webview
@@ -1126,315 +1222,6 @@ fn dispatch_browser_shortcut(
     .map_err(|error| format!("Tarayıcı kısayolu gönderilemedi: {error}"))
 }
 
-fn ai_credential_entry(provider_id: &str) -> Result<keyring::Entry, String> {
-    if !matches!(provider_id, "openai" | "anthropic" | "gemini" | "ollama") {
-        return Err("Unsupported AI provider.".into());
-    }
-    keyring::Entry::new(AI_CREDENTIAL_SERVICE, provider_id)
-        .map_err(|error| format!("Could not access the OS credential store: {error}"))
-}
-
-fn read_ai_api_key(provider_id: &str) -> Result<Option<String>, String> {
-    match ai_credential_entry(provider_id)?.get_password() {
-        Ok(api_key) => Ok(Some(api_key)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(format!(
-            "Could not read the API key from the OS credential store: {error}"
-        )),
-    }
-}
-
-fn require_main_webview(webview: &tauri::Webview) -> Result<(), String> {
-    if webview.label() != "main" {
-        return Err(
-            "AI settings and requests are only available from the browser interface.".into(),
-        );
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn ai_has_api_key(webview: tauri::Webview, provider_id: String) -> Result<bool, String> {
-    require_main_webview(&webview)?;
-    Ok(read_ai_api_key(&provider_id)?.is_some())
-}
-
-#[tauri::command]
-fn set_ai_api_key(
-    webview: tauri::Webview,
-    provider_id: String,
-    api_key: String,
-) -> Result<(), String> {
-    require_main_webview(&webview)?;
-    if api_key.len() > 4096 {
-        return Err("API keys must not exceed 4096 bytes.".into());
-    }
-    let entry = ai_credential_entry(&provider_id)?;
-    if api_key.trim().is_empty() {
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(format!(
-                "Could not remove the API key from the OS credential store: {error}"
-            )),
-        }
-    } else {
-        entry.set_password(api_key.trim()).map_err(|error| {
-            format!("Could not save the API key in the OS credential store: {error}")
-        })
-    }
-}
-
-fn validate_ai_model(model: &str) -> Result<(), String> {
-    if model.is_empty()
-        || model.len() > 160
-        || !model.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | ':')
-        })
-    {
-        return Err("The AI model name is invalid.".into());
-    }
-    Ok(())
-}
-
-fn gemini_endpoint(model: &str, api_key: &str) -> Result<String, String> {
-    let mut url = Url::parse(&format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    ))
-    .map_err(|error| format!("Invalid Gemini endpoint: {error}"))?;
-    url.query_pairs_mut().append_pair("key", api_key);
-    Ok(url.to_string())
-}
-
-fn should_retry_gemini(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 404 | 429 | 503)
-}
-
-async fn send_ai_request(
-    provider_id: &str,
-    model: &str,
-    endpoint: &str,
-    messages: &[AiMessage],
-) -> Result<String, String> {
-    if provider_id != "gemini" {
-        validate_ai_model(model)?;
-    }
-    if messages.is_empty() || messages.len() > 40 {
-        return Err("The conversation must contain between 1 and 40 messages.".into());
-    }
-    if messages.iter().any(|message| {
-        !matches!(message.role.as_str(), "user" | "assistant") || message.content.len() > 60_000
-    }) {
-        return Err("The conversation contains an invalid role or an oversized message.".into());
-    }
-
-    let api_key = read_ai_api_key(provider_id)?;
-    if provider_id != "ollama" && api_key.as_deref().unwrap_or("").is_empty() {
-        return Err("Save an API key in AI Assistant settings before sending a message.".into());
-    }
-    let client = reqwest::Client::builder()
-        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|error| format!("Could not create AI provider client: {error}"))?;
-    let message_values = messages
-        .iter()
-        .map(|message| json!({"role": message.role, "content": message.content}))
-        .collect::<Vec<_>>();
-    let (url, body, auth_header) = match provider_id {
-        "openai" => (
-            "https://api.openai.com/v1/chat/completions".to_string(),
-            json!({"model": model, "messages": message_values, "max_tokens": 2048}),
-            Some(format!("Bearer {}", api_key.as_deref().unwrap_or_default())),
-        ),
-        "anthropic" => {
-            let anthropic_messages = messages
-                .iter()
-                .map(|message| json!({"role": message.role, "content": message.content}))
-                .collect::<Vec<_>>();
-            (
-                "https://api.anthropic.com/v1/messages".to_string(),
-                json!({"model": model, "max_tokens": 2048, "messages": anthropic_messages}),
-                Some(api_key.clone().unwrap_or_default()),
-            )
-        }
-        "gemini" => {
-            let url =
-                gemini_endpoint(GEMINI_PRIMARY_MODEL, api_key.as_deref().unwrap_or_default())?;
-            let contents = messages
-                .iter()
-                .map(|message| {
-                    json!({
-                        "role": if message.role == "assistant" { "model" } else { "user" },
-                        "parts": [{"text": message.content}]
-                    })
-                })
-                .collect::<Vec<_>>();
-            (
-                url.to_string(),
-                json!({"contents": contents, "generationConfig": {"maxOutputTokens": 2048}}),
-                None,
-            )
-        }
-        "ollama" => {
-            let mut url = Url::parse(endpoint)
-                .map_err(|error| format!("Invalid Ollama endpoint: {error}"))?;
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.username().is_empty()
-                || url.password().is_some()
-            {
-                return Err(
-                    "Ollama endpoint must be an HTTP(S) URL without embedded credentials.".into(),
-                );
-            }
-            let path = url.path().trim_end_matches('/');
-            if !path.ends_with("/api/chat") {
-                url.set_path(&format!("{path}/api/chat"));
-            }
-            (
-                url.to_string(),
-                json!({"model": model, "messages": message_values, "stream": false}),
-                api_key
-                    .as_ref()
-                    .filter(|key| !key.trim().is_empty())
-                    .map(|key| format!("Bearer {key}")),
-            )
-        }
-        _ => return Err("Unsupported AI provider.".into()),
-    };
-
-    let mut request = client.post(&url).json(&body);
-    if let Some(auth) = auth_header.as_deref() {
-        request = if provider_id == "anthropic" {
-            request
-                .header("x-api-key", auth)
-                .header("anthropic-version", "2023-06-01")
-        } else {
-            request.header("Authorization", auth)
-        };
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("AI provider request failed: {error}"))?;
-    let response = if provider_id == "gemini" && should_retry_gemini(response.status()) {
-        let fallback_url = gemini_endpoint(
-            GEMINI_FALLBACK_MODEL,
-            api_key.as_deref().unwrap_or_default(),
-        )?;
-        client
-            .post(fallback_url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| format!("AI provider request failed: {error}"))?
-    } else {
-        response
-    };
-    let status = response.status();
-    let response_text = response
-        .text()
-        .await
-        .map_err(|error| format!("Could not read AI provider response: {error}"))?;
-    if !status.is_success() {
-        return Err(format!(
-            "AI provider returned HTTP {status}: {response_text}"
-        ));
-    }
-    let response: Value = serde_json::from_str(&response_text)
-        .map_err(|error| format!("AI provider returned invalid JSON: {error}"))?;
-
-    let answer = match provider_id {
-        "openai" => response["choices"][0]["message"]["content"]
-            .as_str()
-            .map(str::to_owned),
-        "anthropic" => response["content"].as_array().map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("")
-        }),
-        "gemini" => response["candidates"][0]["content"]["parts"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("")
-            }),
-        "ollama" => response["message"]["content"].as_str().map(str::to_owned),
-        _ => None,
-    }
-    .filter(|answer| !answer.trim().is_empty())
-    .ok_or_else(|| {
-        response["error"]["message"]
-            .as_str()
-            .map(|message| format!("AI provider error: {message}"))
-            .unwrap_or_else(|| "AI provider response did not contain a message.".into())
-    })?;
-    Ok(answer)
-}
-
-#[tauri::command]
-async fn chat_with_ai(
-    webview: tauri::Webview,
-    provider_id: String,
-    model: String,
-    endpoint: String,
-    messages: Vec<AiMessage>,
-) -> Result<String, String> {
-    require_main_webview(&webview)?;
-    send_ai_request(&provider_id, &model, &endpoint, &messages).await
-}
-
-#[tauri::command]
-fn extract_active_page_text(
-    webview: tauri::Webview,
-    app: AppHandle,
-    state: State<'_, BrowserState>,
-    tab_id: String,
-    request_id: String,
-) -> Result<(), String> {
-    require_main_webview(&webview)?;
-    let active_tab = state
-        .active_tab
-        .lock()
-        .map_err(|_| "Active tab state is unavailable.".to_string())?
-        .clone();
-    if active_tab.as_deref() != Some(tab_id.as_str()) || is_internal_active(&state, &tab_id)? {
-        return Err("The active tab does not contain an external page.".into());
-    }
-    if request_id.is_empty()
-        || request_id.len() > 80
-        || !request_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        return Err("Invalid page context request identifier.".into());
-    }
-    let webview = app
-        .get_webview(&tab_label(&tab_id)?)
-        .ok_or_else(|| "The active page webview could not be found.".to_string())?;
-    let tab_id_json = serde_json::to_string(&tab_id).map_err(|error| error.to_string())?;
-    let request_id_json = serde_json::to_string(&request_id).map_err(|error| error.to_string())?;
-    let script = format!(
-        r#"(() => {{
-  const invoke = window.__TAURI_INTERNALS__?.invoke;
-  if (typeof invoke === "function") void invoke("report_page_context", {{
-    tabId: {tab_id_json},
-    requestId: {request_id_json},
-    text: (document.body?.innerText ?? "").slice(0, 20000)
-  }}).catch((error) => console.error("Page context could not be sent:", error));
-}})();"#
-    );
-    webview
-        .eval(&script)
-        .map_err(|error| format!("Could not read active page context: {error}"))
-}
-
 fn is_internal_active(state: &BrowserState, tab_id: &str) -> Result<bool, String> {
     Ok(state
         .internal_tab
@@ -1442,44 +1229,6 @@ fn is_internal_active(state: &BrowserState, tab_id: &str) -> Result<bool, String
         .map_err(|_| "Internal tab state is unavailable.".to_string())?
         .as_deref()
         == Some(tab_id))
-}
-
-#[tauri::command]
-fn report_page_context(
-    webview: tauri::Webview,
-    app: AppHandle,
-    state: State<'_, BrowserState>,
-    tab_id: String,
-    request_id: String,
-    text: String,
-) -> Result<(), String> {
-    if webview.label() != tab_label(&tab_id)? {
-        return Err("Page context can only be reported by its source tab.".into());
-    }
-    if request_id.is_empty()
-        || request_id.len() > 80
-        || !request_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        return Err("Invalid page context request identifier.".into());
-    }
-    let active_tab = state
-        .active_tab
-        .lock()
-        .map_err(|_| "Active tab state is unavailable.".to_string())?
-        .clone();
-    if active_tab.as_deref() != Some(tab_id.as_str()) || is_internal_active(&state, &tab_id)? {
-        return Err("Page context is only accepted from the active external tab.".into());
-    }
-    app.emit(
-        "page-context-result",
-        PageContextResult {
-            request_id,
-            text: text.chars().take(20_000).collect(),
-        },
-    )
-    .map_err(|error| format!("Could not deliver page context: {error}"))
 }
 
 fn active_webview_for_tab(
@@ -1690,14 +1439,30 @@ fn show_internal_tab(
         .scratchpad_open
         .lock()
         .map_err(|_| "Scratchpad durumu kullanılamıyor.".to_string())?;
-    let assistant_open = *state
-        .assistant_open
+    let gemini_panel_open = *state
+        .gemini_panel_open
         .lock()
-        .map_err(|_| "AI assistant panel state is unavailable.".to_string())?;
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())?;
+    let right_panel_open = *state
+        .right_panel_open
+        .lock()
+        .map_err(|_| "Right panel state is unavailable.".to_string())?;
 
-    sync_main_webview_geometry(app, true, scratchpad_open, assistant_open, width, height)?;
+    sync_main_webview_geometry(
+        app,
+        true,
+        scratchpad_open,
+        gemini_panel_open,
+        right_panel_open,
+        width,
+        height,
+    )?;
     set_active_tab(state, tab_id.to_string(), true)?;
-    raise_active_webview(app, state)
+    raise_active_webview(app, state)?;
+    if gemini_panel_open {
+        sync_gemini_panel_webview(app, window, true, false)?;
+    }
+    Ok(())
 }
 
 fn update_webview_bounds(
@@ -1705,7 +1470,8 @@ fn update_webview_bounds(
     tab_id: Option<String>,
     is_internal: bool,
     scratchpad_open: bool,
-    assistant_open: bool,
+    gemini_panel_open: bool,
+    right_panel_open: bool,
     physical_size: PhysicalSize<u32>,
     scale_factor: f64,
 ) {
@@ -1713,13 +1479,23 @@ fn update_webview_bounds(
         return;
     }
     let window_width = f64::from(physical_size.width) / scale_factor;
-    let assistant_offset = if assistant_open { AI_PANEL_WIDTH } else { 0.0 };
+    let left_offset = if gemini_panel_open {
+        GEMINI_PANEL_WIDTH
+    } else {
+        0.0
+    };
     let scratchpad_offset = if scratchpad_open {
         SCRATCHPAD_WIDTH
     } else {
         0.0
     };
-    let child_width = (window_width - assistant_offset - scratchpad_offset).max(200.0);
+    let right_panel_offset = if right_panel_open {
+        GEMINI_PANEL_WIDTH
+    } else {
+        0.0
+    };
+    let child_width =
+        (window_width - left_offset - scratchpad_offset - right_panel_offset).max(200.0);
     let window_height = f64::from(physical_size.height) / scale_factor;
     let height = (window_height - TOOLBAR_HEIGHT).max(1.0);
 
@@ -1727,17 +1503,24 @@ fn update_webview_bounds(
         app,
         is_internal,
         scratchpad_open,
-        assistant_open,
+        gemini_panel_open,
+        right_panel_open,
         window_width,
         window_height,
     );
+
+    if let Err(error) =
+        update_gemini_panel_bounds(app, gemini_panel_open, window_width, window_height)
+    {
+        eprintln!("{error}");
+    }
 
     if !is_internal {
         if let Some(tab_id) = tab_id {
             if let Ok(label) = tab_label(&tab_id) {
                 if let Some(webview) = app.get_webview(&label) {
                     let _ = webview
-                        .set_position(LogicalPosition::new(0.0, TOOLBAR_HEIGHT))
+                        .set_position(LogicalPosition::new(left_offset, TOOLBAR_HEIGHT))
                         .and_then(|_| webview.set_size(LogicalSize::new(child_width, height)));
                 }
             }
@@ -1791,7 +1574,7 @@ fn history_tab(
 }
 
 #[tauri::command]
-fn sync_active_webview_bounds(
+async fn sync_active_webview_bounds(
     app: AppHandle,
     state: State<'_, BrowserState>,
     x: f64,
@@ -1799,7 +1582,8 @@ fn sync_active_webview_bounds(
     width: f64,
     height: f64,
     scratchpad_open: bool,
-    assistant_open: bool,
+    gemini_panel_open: bool,
+    right_panel_open: bool,
 ) -> Result<(), String> {
     if ![x, y, width, height].iter().all(|value| value.is_finite())
         || x < 0.0
@@ -1820,10 +1604,18 @@ fn sync_active_webview_bounds(
     let window = app
         .get_window("main")
         .ok_or_else(|| "Ana pencere bulunamadı.".to_string())?;
-    *state
-        .assistant_open
+    let panel_was_open = *state
+        .gemini_panel_open
         .lock()
-        .map_err(|_| "AI assistant panel state is unavailable.".to_string())? = assistant_open;
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())?;
+    *state
+        .gemini_panel_open
+        .lock()
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())? = gemini_panel_open;
+    *state
+        .right_panel_open
+        .lock()
+        .map_err(|_| "Right panel state is unavailable.".to_string())? = right_panel_open;
     let (window_width, window_height) = logical_window_dimensions(&window)?;
 
     let active_tab = state
@@ -1843,12 +1635,22 @@ fn sync_active_webview_bounds(
         &app,
         is_internal,
         scratchpad_open,
-        assistant_open,
+        gemini_panel_open,
+        right_panel_open,
         window_width,
         window_height,
     )?;
+    sync_gemini_panel_webview(
+        &app,
+        &window,
+        gemini_panel_open,
+        gemini_panel_open && !panel_was_open,
+    )?;
 
     if is_internal {
+        if gemini_panel_open {
+            return Ok(());
+        }
         return raise_active_webview(&app, &state);
     }
 
@@ -1860,11 +1662,8 @@ fn sync_active_webview_bounds(
         .set_position(LogicalPosition::new(x, safe_y))
         .and_then(|_| webview.set_size(LogicalSize::new(width, height)))
         .map_err(|error| format!("Sekme boyutu eşitlenemedi: {error}"))?;
-    if assistant_open {
-        app.get_webview("main")
-            .ok_or_else(|| "Ana arayüz webview'ı bulunamadı.".to_string())?
-            .set_focus()
-            .map_err(|error| format!("AI paneline odaklanılamadı: {error}"))
+    if gemini_panel_open {
+        Ok(())
     } else {
         raise_active_webview(&app, &state)
     }
@@ -2041,11 +1840,6 @@ pub fn run() {
             history_tab,
             sync_active_webview_bounds,
             dispatch_browser_shortcut,
-            ai_has_api_key,
-            set_ai_api_key,
-            chat_with_ai,
-            extract_active_page_text,
-            report_page_context,
             open_find_bar,
             escape_page_action,
             toggle_devtools,
@@ -2093,14 +1887,20 @@ pub fn run() {
                 WindowEvent::Resized(physical_size) => {
                     if let Ok(scale_factor) = resize_window.scale_factor() {
                         let state = app_handle.state::<BrowserState>();
-                        let (active_tab, is_internal, scratchpad_open, assistant_open) =
-                            active_webview_layout(&state);
+                        let (
+                            active_tab,
+                            is_internal,
+                            scratchpad_open,
+                            gemini_panel_open,
+                            right_panel_open,
+                        ) = active_webview_layout(&state);
                         update_webview_bounds(
                             &app_handle,
                             active_tab,
                             is_internal,
                             scratchpad_open,
-                            assistant_open,
+                            gemini_panel_open,
+                            right_panel_open,
                             *physical_size,
                             scale_factor,
                         );
@@ -2112,14 +1912,20 @@ pub fn run() {
                     ..
                 } => {
                     let state = app_handle.state::<BrowserState>();
-                    let (active_tab, is_internal, scratchpad_open, assistant_open) =
-                        active_webview_layout(&state);
+                    let (
+                        active_tab,
+                        is_internal,
+                        scratchpad_open,
+                        gemini_panel_open,
+                        right_panel_open,
+                    ) = active_webview_layout(&state);
                     update_webview_bounds(
                         &app_handle,
                         active_tab,
                         is_internal,
                         scratchpad_open,
-                        assistant_open,
+                        gemini_panel_open,
+                        right_panel_open,
                         *new_inner_size,
                         *scale_factor,
                     );
@@ -2135,27 +1941,8 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ddm_download_link, should_retry_gemini, validate_ai_model};
+    use super::ddm_download_link;
     use url::Url;
-
-    #[test]
-    fn ai_model_names_reject_path_and_query_characters() {
-        assert!(validate_ai_model("gpt-4o-mini").is_ok());
-        assert!(validate_ai_model("models/gemini").is_err());
-        assert!(validate_ai_model("model?key=value").is_err());
-    }
-
-    #[test]
-    fn gemini_fallback_is_limited_to_selected_http_statuses() {
-        assert!(should_retry_gemini(reqwest::StatusCode::NOT_FOUND));
-        assert!(should_retry_gemini(reqwest::StatusCode::TOO_MANY_REQUESTS));
-        assert!(should_retry_gemini(
-            reqwest::StatusCode::SERVICE_UNAVAILABLE
-        ));
-        assert!(!should_retry_gemini(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR
-        ));
-    }
 
     #[test]
     fn ddm_download_link_encodes_the_source_url() {

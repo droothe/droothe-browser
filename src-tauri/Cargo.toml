@@ -21,10 +21,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cookie = "0.18"
 tauri = { version = "2", features = ["unstable", "devtools"] }
-reqwest = { version = "0.13", features = ["json"] }
 url = "2"
 ureq = "2"
-keyring = { version = "3.6.3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography"] }

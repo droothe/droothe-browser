@@ -24,13 +24,13 @@ type NavigationBarProps = {
   isNewTab: boolean;
   loading: boolean;
   scratchpadOpen: boolean;
-  assistantOpen: boolean;
+  geminiPanelOpen: boolean;
   error: string;
   onAddressChange: (value: string) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onHistoryAction: (action: "goBack" | "goForward" | "reload" | "stop") => void;
   onToggleScratchpad: () => void;
-  onToggleAssistant: () => void;
+  onToggleGeminiPanel: () => void;
   onOpenVault: () => void;
   onOpenBookmarks: () => void;
   onOpenImport: () => void;
@@ -70,13 +70,13 @@ export default function NavigationBar({
   isNewTab,
   loading,
   scratchpadOpen,
-  assistantOpen,
+  geminiPanelOpen,
   error,
   onAddressChange,
   onSubmit,
   onHistoryAction,
   onToggleScratchpad,
-  onToggleAssistant,
+  onToggleGeminiPanel,
   onOpenVault,
   onOpenBookmarks,
   onOpenImport,
@@ -186,12 +186,12 @@ export default function NavigationBar({
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
-            aria-label="Toggle AI Assistant"
-            title="AI Assistant (Ctrl+Shift+A)"
-            aria-pressed={assistantOpen}
-            onClick={onToggleAssistant}
+            aria-label="Toggle Gemini side panel"
+            title="Gemini (Alt+G)"
+            aria-pressed={geminiPanelOpen}
+            onClick={onToggleGeminiPanel}
             className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors duration-150 hover:bg-[var(--bg-hover)] ${
-              assistantOpen
+              geminiPanelOpen
                 ? "border-r border-[var(--border-subtle)] text-[var(--accent-primary)]"
                 : "text-[var(--text-secondary)] hover:text-[var(--accent-secondary)]"
             }`}
