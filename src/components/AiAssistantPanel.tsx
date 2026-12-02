@@ -25,13 +25,6 @@ const PROVIDERS: { id: ProviderId; label: string; model: string }[] = [
   { id: "gemini", label: "Gemini", model: "gemini-3.8-flash" },
   { id: "ollama", label: "Ollama (local)", model: "llama3.2" },
 ];
-const MODEL_OPTIONS: Record<ProviderId, string[]> = {
-  openai: ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1"],
-  anthropic: ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-1"],
-  gemini: ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
-  ollama: ["llama3.2", "qwen2.5", "mistral", "deepseek-r1"],
-};
-
 function isProviderId(value: unknown): value is ProviderId {
   return PROVIDERS.some((provider) => provider.id === value);
 }
@@ -330,13 +323,6 @@ export default function AiAssistantPanel({
             >
               {PROVIDERS.map((provider) => <option key={provider.id} value={provider.id}>{provider.label}</option>)}
             </select>
-          </label>
-          <label className="block text-[10px] text-[var(--text-secondary)]">
-            Model
-            <input list="droothe-ai-models" value={settings.model} onChange={(event) => updateSettings({ ...settings, model: event.target.value })} className="mt-1 h-8 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-primary)]" />
-            <datalist id="droothe-ai-models">
-              {MODEL_OPTIONS[settings.providerId].map((model) => <option key={model} value={model} />)}
-            </datalist>
           </label>
           {settings.providerId === "ollama" && (
             <label className="block text-[10px] text-[var(--text-secondary)]">
