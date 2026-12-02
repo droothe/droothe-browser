@@ -19,6 +19,8 @@ const TOOLBAR_HEIGHT: f64 = 84.0;
 const SCRATCHPAD_WIDTH: f64 = 360.0;
 const AI_PANEL_WIDTH: f64 = 360.0;
 const AI_CREDENTIAL_SERVICE: &str = "com.droothe.browser.ai";
+const GEMINI_PRIMARY_MODEL: &str = "gemini-3.8-flash";
+const GEMINI_FALLBACK_MODEL: &str = "gemini-3.5-flash-lite";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1194,13 +1196,28 @@ fn validate_ai_model(model: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn gemini_endpoint(model: &str, api_key: &str) -> Result<String, String> {
+    let mut url = Url::parse(&format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    ))
+    .map_err(|error| format!("Invalid Gemini endpoint: {error}"))?;
+    url.query_pairs_mut().append_pair("key", api_key);
+    Ok(url.to_string())
+}
+
+fn should_retry_gemini(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 404 | 429 | 503)
+}
+
 async fn send_ai_request(
     provider_id: &str,
     model: &str,
     endpoint: &str,
     messages: &[AiMessage],
 ) -> Result<String, String> {
-    validate_ai_model(model)?;
+    if provider_id != "gemini" {
+        validate_ai_model(model)?;
+    }
     if messages.is_empty() || messages.len() > 40 {
         return Err("The conversation must contain between 1 and 40 messages.".into());
     }
@@ -1243,12 +1260,8 @@ async fn send_ai_request(
             )
         }
         "gemini" => {
-            let mut url = Url::parse(&format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            ))
-            .map_err(|error| format!("Invalid Gemini endpoint: {error}"))?;
-            url.query_pairs_mut()
-                .append_pair("key", api_key.as_deref().unwrap_or_default());
+            let url =
+                gemini_endpoint(GEMINI_PRIMARY_MODEL, api_key.as_deref().unwrap_or_default())?;
             let contents = messages
                 .iter()
                 .map(|message| {
@@ -1283,6 +1296,7 @@ async fn send_ai_request(
                 url.to_string(),
                 json!({"model": model, "messages": message_values, "stream": false}),
                 api_key
+                    .as_ref()
                     .filter(|key| !key.trim().is_empty())
                     .map(|key| format!("Bearer {key}")),
             )
@@ -1304,6 +1318,20 @@ async fn send_ai_request(
         .send()
         .await
         .map_err(|error| format!("AI provider request failed: {error}"))?;
+    let response = if provider_id == "gemini" && should_retry_gemini(response.status()) {
+        let fallback_url = gemini_endpoint(
+            GEMINI_FALLBACK_MODEL,
+            api_key.as_deref().unwrap_or_default(),
+        )?;
+        client
+            .post(fallback_url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| format!("AI provider request failed: {error}"))?
+    } else {
+        response
+    };
     let status = response.status();
     let response_text = response
         .text()
@@ -2107,7 +2135,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ddm_download_link, validate_ai_model};
+    use super::{ddm_download_link, should_retry_gemini, validate_ai_model};
     use url::Url;
 
     #[test]
@@ -2115,6 +2143,18 @@ mod tests {
         assert!(validate_ai_model("gpt-4o-mini").is_ok());
         assert!(validate_ai_model("models/gemini").is_err());
         assert!(validate_ai_model("model?key=value").is_err());
+    }
+
+    #[test]
+    fn gemini_fallback_is_limited_to_selected_http_statuses() {
+        assert!(should_retry_gemini(reqwest::StatusCode::NOT_FOUND));
+        assert!(should_retry_gemini(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(should_retry_gemini(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(!should_retry_gemini(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        ));
     }
 
     #[test]
