@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import ImportBrowserModal from "./components/ImportBrowserModal";
+import InternalBrowserPage from "./components/InternalBrowserPage";
 import NewTabView from "./components/NewTabView";
 import NavigationBar from "./components/NavigationBar";
 import ScratchpadDrawer from "./components/ScratchpadDrawer";
@@ -13,6 +14,8 @@ import {
   isNewTabUrl,
   NEW_TAB_TITLE,
   NEW_TAB_URL,
+  getInternalPage,
+  isInternalBrowserUrl,
   resolveAddress,
 } from "./utils/address";
 
@@ -21,7 +24,7 @@ type TabNavigationUpdate = { tabId: string; url: string };
 type BrowserShortcut = { tabId: string; shortcut: string };
 type SavedPage = { title: string; url: string };
 const SCRATCHPAD_WIDTH = 360;
-const GEMINI_PANEL_WIDTH = 360;
+const DEFAULT_GEMINI_PANEL_WIDTH = 360;
 const HISTORY_STORAGE_KEY = "droothe_browser_history";
 const BOOKMARKS_STORAGE_KEY = "droothe_browser_bookmarks";
 type ShortcutActions = {
@@ -45,12 +48,12 @@ function App() {
   const [isScratchpadOpen, setIsScratchpadOpen] = useState(false);
   const [isScratchpadMounted, setIsScratchpadMounted] = useState(false);
   const [isGeminiPanelOpen, setIsGeminiPanelOpen] = useState(false);
+  const [geminiPanelWidth, setGeminiPanelWidth] = useState(DEFAULT_GEMINI_PANEL_WIDTH);
   const [isVaultOpen, setIsVaultOpen] = useState(false);
   const [isImportOpen, setIsImportOpen] = useState(false);
   const [historyPages, setHistoryPages] = useState<SavedPage[]>([]);
   const [bookmarks, setBookmarks] = useState<SavedPage[]>([]);
   const [storageReady, setStorageReady] = useState(false);
-  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isBookmarksOpen, setIsBookmarksOpen] = useState(false);
   const [notice, setNotice] = useState("");
   const nextId = useRef(1);
@@ -61,11 +64,13 @@ function App() {
   const closedTabs = useRef<BrowserTab[]>([]);
   const shortcutActionsRef = useRef<ShortcutActions | null>(null);
   const boundsSyncQueue = useRef<Promise<void>>(Promise.resolve());
+  const internalNavigationHistory = useRef<Record<string, string[]>>({});
 
   const activeTab = tabs.find((tab) => tab.id === activeId);
   const activeIsNewTab = Boolean(activeTab && isNewTabUrl(activeTab.url));
+  const activeInternalPage = activeTab ? getInternalPage(activeTab.url) : null;
   const activeLoading = activeId ? Boolean(loadingByTab[activeId]) : false;
-  const isRightPanelOpen = isHistoryOpen || isBookmarksOpen;
+  const isRightPanelOpen = isBookmarksOpen;
   const geminiPanelOpen = isGeminiPanelOpen && !isVaultOpen && !isImportOpen;
 
   const handleError = useCallback((message: string) => setError(message), []);
@@ -105,6 +110,23 @@ function App() {
   }, [historyPages, bookmarks, storageReady]);
 
   useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen<number>("gemini-panel-width-updated", (event) => {
+      setGeminiPanelWidth(event.payload);
+    })
+      .then((stopListening) => {
+        if (cancelled) stopListening();
+        else unlisten = stopListening;
+      })
+      .catch((reason) => setError(String(reason)));
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
     if (isScratchpadOpen) {
       setIsScratchpadMounted(true);
       return;
@@ -139,6 +161,7 @@ function App() {
     const closedTab = tabs[index];
     const remaining = tabs.filter((tab) => tab.id !== tabId);
     setTabs(remaining);
+    delete internalNavigationHistory.current[tabId];
 
     try {
       await invoke("close_tab", { tabId });
@@ -173,16 +196,21 @@ function App() {
     }
   }
 
-  async function navigateTo(target: string) {
+  async function navigateTo(target: string, rememberInternalHistory = true) {
     if (!activeId) return;
 
     const url = isNewTabUrl(target) ? NEW_TAB_URL : target;
-    const isInternal = isNewTabUrl(url);
-    setAddress(isInternal ? "" : url);
+    const isInternal = isInternalBrowserUrl(url);
+    const currentTab = tabs.find((tab) => tab.id === activeId);
+    if (rememberInternalHistory && isInternal && currentTab && currentTab.url !== url) {
+      const history = internalNavigationHistory.current[activeId] ?? [];
+      internalNavigationHistory.current[activeId] = [...history, currentTab.url].slice(-50);
+    }
+    setAddress(isNewTabUrl(url) ? "" : url);
     setTabs((current) =>
       current.map((tab) =>
         tab.id === activeId
-          ? { ...tab, url, title: isInternal ? NEW_TAB_TITLE : fallbackTabTitle(url) }
+          ? { ...tab, url, title: fallbackTabTitle(url) }
           : tab,
       ),
     );
@@ -207,6 +235,13 @@ function App() {
     action: "goBack" | "goForward" | "reload" | "hardReload" | "stop" | "zoomIn" | "zoomOut" | "zoomReset",
   ) {
     if (!activeId) return;
+    if (action === "goBack" && activeTab && isInternalBrowserUrl(activeTab.url)) {
+      const history = internalNavigationHistory.current[activeId] ?? [];
+      const previousUrl = history.pop() ?? NEW_TAB_URL;
+      internalNavigationHistory.current[activeId] = history;
+      await navigateTo(previousUrl, false);
+      return;
+    }
     try {
       await invoke("history_tab", { tabId: activeId, action });
       if (action === "stop") {
@@ -219,10 +254,9 @@ function App() {
   }
 
   function bookmarkCurrentPage() {
-    if (!activeTab || isNewTabUrl(activeTab.url)) return;
+    if (!activeTab || isInternalBrowserUrl(activeTab.url)) return;
     setIsGeminiPanelOpen(false);
     setIsScratchpadOpen(false);
-    setIsHistoryOpen(false);
     setIsBookmarksOpen(true);
     setBookmarks((current) => {
       if (current.some((page) => page.url === activeTab.url)) return current;
@@ -290,10 +324,19 @@ function App() {
           setIsGeminiPanelOpen(false);
           setIsScratchpadOpen(false);
           setIsBookmarksOpen(false);
-          setIsHistoryOpen(true);
+          void navigateTo("droothe://history");
           break;
         case "downloads":
-          void invoke("open_downloads").catch((reason) => setError(String(reason)));
+          setIsGeminiPanelOpen(false);
+          setIsScratchpadOpen(false);
+          setIsBookmarksOpen(false);
+          void navigateTo("droothe://downloads");
+          break;
+        case "settings":
+          setIsGeminiPanelOpen(false);
+          setIsScratchpadOpen(false);
+          setIsBookmarksOpen(false);
+          void navigateTo("droothe://settings");
           break;
         case "bookmark":
           actions.bookmark();
@@ -304,7 +347,6 @@ function App() {
           }
           break;
         case "escape": {
-          setIsHistoryOpen(false);
           setIsBookmarksOpen(false);
           const activeId = actions.activeId;
           if (activeId) {
@@ -328,7 +370,6 @@ function App() {
           setIsScratchpadOpen((open) => !open);
           break;
         case "toggle-gemini-panel":
-          setIsHistoryOpen(false);
           setIsBookmarksOpen(false);
           setIsGeminiPanelOpen((open) => !open);
           break;
@@ -365,6 +406,7 @@ function App() {
       else if (modifier && !event.shiftKey && key === "n") shortcut = "new-window";
       else if (modifier && !event.shiftKey && key === "h") shortcut = "history";
       else if (modifier && !event.shiftKey && key === "j") shortcut = "downloads";
+      else if (modifier && !event.shiftKey && key === ",") shortcut = "settings";
       else if (modifier && !event.shiftKey && key === "d") shortcut = "bookmark";
       else if (modifier && !event.shiftKey && key === "f") shortcut = "find";
       else if (modifier && (key === "+" || key === "=")) shortcut = "zoom-in";
@@ -505,10 +547,10 @@ function App() {
           const viewportWidth = rect.width > 0 ? rect.width : innerSize.width / scaleFactor;
           const height = Math.max(1, innerSize.height / scaleFactor - 84);
           const rightPanelOpen = isRightPanelOpen && !isVaultOpen && !isImportOpen;
-          const leftOffset = geminiPanelOpen ? GEMINI_PANEL_WIDTH : 0;
+          const leftOffset = geminiPanelOpen ? geminiPanelWidth : 0;
           const rightOffset =
             (isScratchpadOpen ? SCRATCHPAD_WIDTH : 0) +
-            (rightPanelOpen ? GEMINI_PANEL_WIDTH : 0);
+            (rightPanelOpen ? DEFAULT_GEMINI_PANEL_WIDTH : 0);
           const width = Math.max(200, viewportWidth - leftOffset - rightOffset);
           await invoke("sync_active_webview_bounds", {
             x: leftOffset,
@@ -517,6 +559,7 @@ function App() {
             height,
             scratchpadOpen: isScratchpadOpen,
             geminiPanelOpen,
+            geminiPanelWidth,
             rightPanelOpen,
           });
         })
@@ -545,7 +588,15 @@ function App() {
       unlistenResize?.();
       observer.disconnect();
     };
-  }, [activeId, isScratchpadOpen, isRightPanelOpen, geminiPanelOpen, isVaultOpen, isImportOpen]);
+  }, [
+    activeId,
+    isScratchpadOpen,
+    isRightPanelOpen,
+    geminiPanelOpen,
+    geminiPanelWidth,
+    isVaultOpen,
+    isImportOpen,
+  ]);
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--bg-shell)] text-[var(--text-primary)]">
@@ -565,59 +616,74 @@ function App() {
           activeUrl={activeTab?.url ?? ""}
           isNewTab={activeIsNewTab}
           loading={activeLoading}
-          scratchpadOpen={isScratchpadOpen}
           geminiPanelOpen={geminiPanelOpen}
           error={error}
           onAddressChange={setAddress}
           onSubmit={navigate}
           onHistoryAction={(action) => void runHistoryAction(action)}
-          onToggleScratchpad={() => setIsScratchpadOpen((open) => !open)}
           onToggleGeminiPanel={() => {
-            setIsHistoryOpen(false);
             setIsBookmarksOpen(false);
             setIsGeminiPanelOpen((open) => !open);
           }}
-          onOpenVault={() => setIsVaultOpen(true)}
           onOpenBookmarks={() => {
             setIsGeminiPanelOpen(false);
             setIsScratchpadOpen(false);
-            setIsHistoryOpen(false);
             setIsBookmarksOpen(true);
           }}
           onOpenImport={() => setIsImportOpen(true)}
+          onOpenSettings={() => {
+            setIsGeminiPanelOpen(false);
+            setIsScratchpadOpen(false);
+            setIsBookmarksOpen(false);
+            void navigateTo("droothe://settings");
+          }}
           onError={handleError}
         />
         {activeTab && <span className="sr-only">{activeTab.title}</span>}
       </header>
       <div ref={viewportRef} className="relative min-h-0 flex-1 overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setIsVaultOpen(true)}
-          className="absolute right-3 top-3 z-20 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] shadow-lg hover:border-[var(--accent-primary)]"
-        >
-          Kasa
-        </button>
-        {activeIsNewTab && (
+        {(activeIsNewTab || activeInternalPage) && (
           <div
             className="h-full min-w-0"
             style={{
               boxSizing: "border-box",
-              marginLeft: geminiPanelOpen ? GEMINI_PANEL_WIDTH : 0,
+              marginLeft: geminiPanelOpen ? geminiPanelWidth : 0,
               width: `max(0px, calc(100% - ${
                 (isScratchpadOpen ? SCRATCHPAD_WIDTH : 0) +
-                (geminiPanelOpen ? GEMINI_PANEL_WIDTH : 0) +
-                (isRightPanelOpen && !isVaultOpen && !isImportOpen ? GEMINI_PANEL_WIDTH : 0)
+                (geminiPanelOpen ? geminiPanelWidth : 0) +
+                (isRightPanelOpen && !isVaultOpen && !isImportOpen
+                  ? DEFAULT_GEMINI_PANEL_WIDTH
+                  : 0)
               }px))`,
             }}
           >
-            <NewTabView onNavigate={(url) => void navigateTo(url)} onError={handleError} />
+            {activeIsNewTab ? (
+              <NewTabView onNavigate={(url) => void navigateTo(url)} onError={handleError} />
+            ) : activeInternalPage ? (
+              <InternalBrowserPage
+                page={activeInternalPage}
+                history={historyPages}
+                onNavigate={(url) => void navigateTo(url)}
+                onClearHistory={() => setHistoryPages([])}
+                onOpenVault={() => setIsVaultOpen(true)}
+                onOpenImport={() => setIsImportOpen(true)}
+                onOpenDownloads={() =>
+                  void invoke("open_downloads").catch((reason) => setError(String(reason)))
+                }
+                onToggleScratchpad={() => setIsScratchpadOpen((open) => !open)}
+              />
+            ) : null}
           </div>
         )}
       </div>
       {isScratchpadMounted && (
         <ScratchpadDrawer
           open={isScratchpadOpen}
-          rightOffset={isRightPanelOpen && !isVaultOpen && !isImportOpen ? GEMINI_PANEL_WIDTH : 0}
+          rightOffset={
+            isRightPanelOpen && !isVaultOpen && !isImportOpen
+              ? DEFAULT_GEMINI_PANEL_WIDTH
+              : 0
+          }
           currentPage={activeTab ? { title: activeTab.title, url: activeTab.url } : null}
           onClose={() => setIsScratchpadOpen(false)}
           onError={handleError}
@@ -635,25 +701,24 @@ function App() {
         onNavigate={(url) => void navigateTo(url)}
         onError={handleError}
       />
-      {(isHistoryOpen || isBookmarksOpen) && (
+      {isBookmarksOpen && (
         <aside
-          aria-label={isHistoryOpen ? "Browsing history" : "Bookmarks"}
+          aria-label="Bookmarks"
           className="absolute bottom-0 right-0 top-[84px] z-30 flex w-[360px] flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-2xl"
         >
           <header className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3">
-            <h2 className="text-sm font-semibold">{isHistoryOpen ? "History" : "Bookmarks"}</h2>
-            <button type="button" aria-label="Close saved pages" onClick={() => { setIsHistoryOpen(false); setIsBookmarksOpen(false); }} className="rounded px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">×</button>
+            <h2 className="text-sm font-semibold">Yer İmleri</h2>
+            <button type="button" aria-label="Close saved pages" onClick={() => setIsBookmarksOpen(false)} className="rounded px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">×</button>
           </header>
           <div className="min-h-0 flex-1 overflow-y-auto p-2">
-            {(isHistoryOpen ? historyPages : bookmarks).length === 0 ? (
-              <p className="p-5 text-center text-xs text-[var(--text-muted)]">No saved pages yet.</p>
+            {bookmarks.length === 0 ? (
+              <p className="p-5 text-center text-xs text-[var(--text-muted)]">Henüz yer imi yok.</p>
             ) : (
-              (isHistoryOpen ? historyPages : bookmarks).map((page) => (
+              bookmarks.map((page) => (
                 <button
                   key={`${page.url}-${page.title}`}
                   type="button"
                   onClick={() => {
-                    setIsHistoryOpen(false);
                     setIsBookmarksOpen(false);
                     void navigateTo(page.url);
                   }}

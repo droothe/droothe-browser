@@ -4,12 +4,10 @@ import {
   Bookmark,
   Download,
   Info,
-  KeyRound,
   RotateCw,
   Settings,
   ShieldCheck,
   Sparkles,
-  StickyNote,
   X,
 } from "lucide-react";
 import { FormEvent, ReactNode, RefObject } from "react";
@@ -23,17 +21,15 @@ type NavigationBarProps = {
   activeUrl: string;
   isNewTab: boolean;
   loading: boolean;
-  scratchpadOpen: boolean;
   geminiPanelOpen: boolean;
   error: string;
   onAddressChange: (value: string) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onHistoryAction: (action: "goBack" | "goForward" | "reload" | "stop") => void;
-  onToggleScratchpad: () => void;
   onToggleGeminiPanel: () => void;
-  onOpenVault: () => void;
   onOpenBookmarks: () => void;
   onOpenImport: () => void;
+  onOpenSettings: () => void;
   onError: (message: string) => void;
 };
 
@@ -69,17 +65,15 @@ export default function NavigationBar({
   activeUrl,
   isNewTab,
   loading,
-  scratchpadOpen,
   geminiPanelOpen,
   error,
   onAddressChange,
   onSubmit,
   onHistoryAction,
-  onToggleScratchpad,
   onToggleGeminiPanel,
-  onOpenVault,
   onOpenBookmarks,
   onOpenImport,
+  onOpenSettings,
   onError,
 }: NavigationBarProps) {
   const isSecure = address.trim().toLowerCase().startsWith("https://");
@@ -141,49 +135,26 @@ export default function NavigationBar({
               </span>
             )}
             <div className="ml-2 flex shrink-0 items-center gap-0.5 border-l border-[var(--border-subtle)] pl-1.5">
-              <ShieldsPopover
-                activeId={activeId}
-                url={activeUrl}
-                onReload={() => onHistoryAction("reload")}
-                onError={onError}
-              />
               <button
                 type="button"
-                aria-label="Bookmarks"
-                title="Bookmarks"
+                aria-label="Save this page"
+                title="Save this page"
                 onClick={onOpenBookmarks}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-secondary)]"
               >
                 <Bookmark size={14} />
-              </button>
-              <button
-                type="button"
-                aria-label="Droothe Vault"
-                title="Droothe Vault"
-                onClick={onOpenVault}
-                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-secondary)]"
-              >
-                <KeyRound size={14} />
-              </button>
-              <button
-                type="button"
-                aria-label="Quick Scratchpad"
-                title="Quick Scratchpad"
-                aria-pressed={scratchpadOpen}
-                onClick={onToggleScratchpad}
-                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)] ${
-                  scratchpadOpen
-                    ? "text-[var(--accent-primary)]"
-                    : "text-[var(--text-muted)] hover:text-[var(--accent-secondary)]"
-                }`}
-              >
-                <StickyNote size={14} />
               </button>
             </div>
           </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          <ShieldsPopover
+            activeId={activeId}
+            url={activeUrl}
+            onReload={() => onHistoryAction("reload")}
+            onError={onError}
+          />
           <button
             type="button"
             aria-label="Toggle Gemini side panel"
@@ -205,8 +176,8 @@ export default function NavigationBar({
           <button
             type="button"
             aria-label="Settings"
-            title="Settings"
-            onClick={onOpenImport}
+            title="Ayarlar"
+            onClick={onOpenSettings}
             className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Settings size={16} />

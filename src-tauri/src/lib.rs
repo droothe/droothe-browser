@@ -13,6 +13,7 @@ use url::Url;
 const TOOLBAR_HEIGHT: f64 = 84.0;
 const SCRATCHPAD_WIDTH: f64 = 360.0;
 const GEMINI_PANEL_WIDTH: f64 = 360.0;
+const GEMINI_PANEL_MIN_WIDTH: f64 = 260.0;
 const GEMINI_PANEL_LABEL: &str = "gemini-panel";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -34,6 +35,7 @@ struct BrowserState {
     internal_tab: Mutex<Option<String>>,
     scratchpad_open: Mutex<bool>,
     gemini_panel_open: Mutex<bool>,
+    gemini_panel_width: Mutex<f64>,
     right_panel_open: Mutex<bool>,
     devtools_open: Mutex<bool>,
 }
@@ -84,12 +86,15 @@ fn ddm_download_link(url: &Url) -> String {
     format!("ddm://download?url={encoded_url}")
 }
 
-fn is_new_tab_url(value: &str) -> bool {
-    value.trim().is_empty()
-        || value
+fn is_internal_url(value: &str) -> bool {
+    matches!(
+        value
             .trim()
             .trim_end_matches('/')
-            .eq_ignore_ascii_case("droothe://newtab")
+            .to_ascii_lowercase()
+            .as_str(),
+        "droothe://newtab" | "droothe://settings" | "droothe://downloads" | "droothe://history"
+    )
 }
 
 fn logical_window_dimensions(window: &Window) -> Result<(f64, f64), String> {
@@ -102,6 +107,26 @@ fn logical_window_dimensions(window: &Window) -> Result<(f64, f64), String> {
     let width = f64::from(physical_size.width) / scale_factor;
     let height = f64::from(physical_size.height) / scale_factor;
     Ok((width, height))
+}
+
+fn clamped_gemini_panel_width(width: f64, window_width: f64) -> f64 {
+    let maximum = (window_width / 2.0).max(1.0);
+    let minimum = GEMINI_PANEL_MIN_WIDTH.min(maximum);
+    width.clamp(minimum, maximum)
+}
+
+fn current_gemini_panel_width(state: &BrowserState, window_width: f64) -> f64 {
+    let width = state
+        .gemini_panel_width
+        .lock()
+        .map(|width| *width)
+        .unwrap_or(GEMINI_PANEL_WIDTH);
+    let requested = if width > 0.0 {
+        width
+    } else {
+        GEMINI_PANEL_WIDTH
+    };
+    clamped_gemini_panel_width(requested, window_width)
 }
 
 fn set_active_tab(state: &BrowserState, tab_id: String, is_internal: bool) -> Result<(), String> {
@@ -171,7 +196,7 @@ fn child_webview_dimensions(
         .lock()
         .map_err(|_| "Scratchpad durumu kullanılamıyor.".to_string())?;
     let x = if gemini_panel_open {
-        GEMINI_PANEL_WIDTH
+        current_gemini_panel_width(state, window_width)
     } else {
         0.0
     };
@@ -241,18 +266,17 @@ fn sync_main_webview_geometry(
 fn sync_gemini_panel_webview(
     app: &AppHandle,
     window: &Window,
+    state: &BrowserState,
     open: bool,
     focus: bool,
 ) -> Result<(), String> {
     let (window_width, window_height) = logical_window_dimensions(window)?;
+    let panel_width = current_gemini_panel_width(state, window_width);
     let position = LogicalPosition::new(0.0, TOOLBAR_HEIGHT);
-    let size = LogicalSize::new(
-        GEMINI_PANEL_WIDTH.min(window_width),
-        (window_height - TOOLBAR_HEIGHT).max(1.0),
-    );
+    let size = LogicalSize::new(panel_width, (window_height - TOOLBAR_HEIGHT).max(1.0));
 
     if let Some(webview) = app.get_webview(GEMINI_PANEL_LABEL) {
-        update_gemini_panel_bounds(app, open, window_width, window_height)?;
+        update_gemini_panel_bounds(app, state, open, window_width, window_height)?;
         if focus {
             webview
                 .set_focus()
@@ -277,11 +301,58 @@ fn sync_gemini_panel_webview(
       .catch((error) => console.error("Gemini panel shortcut failed:", error));
   }
 }, true);"#;
+    let resize_script = r#"(() => {
+  const id = "__droothe_gemini_resize_handle";
+  const install = () => {
+    if (!document.body || document.getElementById(id)) return;
+    const handle = document.createElement("div");
+    handle.id = id;
+    handle.setAttribute("role", "separator");
+    handle.setAttribute("aria-label", "Resize Gemini panel");
+    handle.style.cssText = "position:fixed;right:0;top:84px;bottom:0;width:10px;z-index:2147483647;cursor:col-resize;touch-action:none;background:linear-gradient(90deg,transparent 4px,#ffffff20 4px,#ffffff20 6px,transparent 6px)";
+    handle.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      handle.setPointerCapture(event.pointerId);
+      const startX = event.clientX;
+      const startWidth = document.documentElement.clientWidth;
+      let frame = 0;
+      let requestedWidth = startWidth;
+      const resize = () => {
+        frame = 0;
+        const invoke = window.__TAURI_INTERNALS__?.invoke;
+        if (typeof invoke === "function") {
+          void invoke("resize_gemini_panel", { width: Math.round(requestedWidth) })
+            .catch((error) => console.error("Could not resize Gemini panel:", error));
+        }
+      };
+      const move = (moveEvent) => {
+        requestedWidth = startWidth + moveEvent.clientX - startX;
+        if (!frame) frame = requestAnimationFrame(resize);
+      };
+      const stop = () => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", stop);
+        if (frame) cancelAnimationFrame(frame);
+        resize();
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", stop, { once: true });
+    });
+    document.body.appendChild(handle);
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", install, { once: true });
+  } else {
+    install();
+  }
+})();"#;
     // Keep Tauri's default WebView2 profile so Gemini shares cookies with browser tabs.
     window
         .add_child(
             WebviewBuilder::new(GEMINI_PANEL_LABEL, WebviewUrl::External(url))
-                .initialization_script(shortcut_script),
+                .initialization_script(shortcut_script)
+                .initialization_script(resize_script),
             position,
             size,
         )
@@ -298,6 +369,7 @@ fn sync_gemini_panel_webview(
 
 fn update_gemini_panel_bounds(
     app: &AppHandle,
+    state: &BrowserState,
     open: bool,
     window_width: f64,
     window_height: f64,
@@ -311,11 +383,12 @@ fn update_gemini_panel_bounds(
             .map_err(|error| format!("Gemini side panel could not be hidden: {error}"));
     }
 
+    let panel_width = current_gemini_panel_width(state, window_width);
     webview
         .set_position(LogicalPosition::new(0.0, TOOLBAR_HEIGHT))
         .and_then(|_| {
             webview.set_size(LogicalSize::new(
-                GEMINI_PANEL_WIDTH.min(window_width),
+                panel_width,
                 (window_height - TOOLBAR_HEIGHT).max(1.0),
             ))
         })
@@ -1460,13 +1533,14 @@ fn show_internal_tab(
     set_active_tab(state, tab_id.to_string(), true)?;
     raise_active_webview(app, state)?;
     if gemini_panel_open {
-        sync_gemini_panel_webview(app, window, true, false)?;
+        sync_gemini_panel_webview(app, window, state, true, false)?;
     }
     Ok(())
 }
 
 fn update_webview_bounds(
     app: &AppHandle,
+    state: &BrowserState,
     tab_id: Option<String>,
     is_internal: bool,
     scratchpad_open: bool,
@@ -1479,11 +1553,14 @@ fn update_webview_bounds(
         return;
     }
     let window_width = f64::from(physical_size.width) / scale_factor;
-    let left_offset = if gemini_panel_open {
-        GEMINI_PANEL_WIDTH
-    } else {
-        0.0
-    };
+    let panel_width = current_gemini_panel_width(state, window_width);
+    if let Ok(mut stored_width) = state.gemini_panel_width.lock() {
+        *stored_width = panel_width;
+    }
+    if let Err(error) = app.emit("gemini-panel-width-updated", panel_width) {
+        eprintln!("Gemini panel width could not be emitted: {error}");
+    }
+    let left_offset = if gemini_panel_open { panel_width } else { 0.0 };
     let scratchpad_offset = if scratchpad_open {
         SCRATCHPAD_WIDTH
     } else {
@@ -1510,7 +1587,7 @@ fn update_webview_bounds(
     );
 
     if let Err(error) =
-        update_gemini_panel_bounds(app, gemini_panel_open, window_width, window_height)
+        update_gemini_panel_bounds(app, state, gemini_panel_open, window_width, window_height)
     {
         eprintln!("{error}");
     }
@@ -1583,9 +1660,12 @@ async fn sync_active_webview_bounds(
     height: f64,
     scratchpad_open: bool,
     gemini_panel_open: bool,
+    gemini_panel_width: f64,
     right_panel_open: bool,
 ) -> Result<(), String> {
-    if ![x, y, width, height].iter().all(|value| value.is_finite())
+    if ![x, y, width, height, gemini_panel_width]
+        .iter()
+        .all(|value| value.is_finite())
         || x < 0.0
         || y < TOOLBAR_HEIGHT - 2.0
         || width <= 0.0
@@ -1617,6 +1697,13 @@ async fn sync_active_webview_bounds(
         .lock()
         .map_err(|_| "Right panel state is unavailable.".to_string())? = right_panel_open;
     let (window_width, window_height) = logical_window_dimensions(&window)?;
+    let panel_width = clamped_gemini_panel_width(gemini_panel_width, window_width);
+    *state
+        .gemini_panel_width
+        .lock()
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())? = panel_width;
+    app.emit("gemini-panel-width-updated", panel_width)
+        .map_err(|error| format!("Gemini panel genişliği gönderilemedi: {error}"))?;
 
     let active_tab = state
         .active_tab
@@ -1643,6 +1730,7 @@ async fn sync_active_webview_bounds(
     sync_gemini_panel_webview(
         &app,
         &window,
+        &state,
         gemini_panel_open,
         gemini_panel_open && !panel_was_open,
     )?;
@@ -1670,6 +1758,82 @@ async fn sync_active_webview_bounds(
 }
 
 #[tauri::command]
+fn resize_gemini_panel(
+    app: AppHandle,
+    state: State<'_, BrowserState>,
+    width: f64,
+) -> Result<f64, String> {
+    if !width.is_finite() {
+        return Err("Gemini panel genişliği geçersiz.".into());
+    }
+
+    let window = app
+        .get_window("main")
+        .ok_or_else(|| "Ana pencere bulunamadı.".to_string())?;
+    let (window_width, window_height) = logical_window_dimensions(&window)?;
+    let width = clamped_gemini_panel_width(width, window_width);
+    *state
+        .gemini_panel_width
+        .lock()
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())? = width;
+
+    let panel_open = *state
+        .gemini_panel_open
+        .lock()
+        .map_err(|_| "Gemini panel state is unavailable.".to_string())?;
+    update_gemini_panel_bounds(&app, &state, panel_open, window_width, window_height)?;
+
+    let active_tab = state
+        .active_tab
+        .lock()
+        .map_err(|_| "Active tab state is unavailable.".to_string())?
+        .clone();
+    let internal_tab = state
+        .internal_tab
+        .lock()
+        .map_err(|_| "Internal tab state is unavailable.".to_string())?
+        .clone();
+    if panel_open {
+        if let Some(tab_id) = active_tab.filter(|tab_id| internal_tab.as_deref() != Some(tab_id)) {
+            if let Some(webview) = app.get_webview(&tab_label(&tab_id)?) {
+                let scratchpad_open = *state
+                    .scratchpad_open
+                    .lock()
+                    .map_err(|_| "Scratchpad state is unavailable.".to_string())?;
+                let right_panel_open = *state
+                    .right_panel_open
+                    .lock()
+                    .map_err(|_| "Right panel state is unavailable.".to_string())?;
+                let right_offset = if right_panel_open {
+                    GEMINI_PANEL_WIDTH
+                } else {
+                    0.0
+                };
+                let scratchpad_offset = if scratchpad_open {
+                    SCRATCHPAD_WIDTH
+                } else {
+                    0.0
+                };
+                webview
+                    .set_position(LogicalPosition::new(width, TOOLBAR_HEIGHT))
+                    .and_then(|_| {
+                        webview.set_size(LogicalSize::new(
+                            (window_width - width - right_offset - scratchpad_offset).max(200.0),
+                            (window_height - TOOLBAR_HEIGHT).max(1.0),
+                        ))
+                    })
+                    .map_err(|error| {
+                        format!("Gemini boyutu değişirken sekme güncellenemedi: {error}")
+                    })?;
+            }
+        }
+    }
+    app.emit("gemini-panel-width-updated", width)
+        .map_err(|error| format!("Gemini panel genişliği gönderilemedi: {error}"))?;
+    Ok(width)
+}
+
+#[tauri::command]
 async fn open_tab(
     app: AppHandle,
     state: State<'_, BrowserState>,
@@ -1686,7 +1850,7 @@ async fn open_tab(
     let window = app
         .get_window("main")
         .ok_or_else(|| "Ana pencere bulunamadı.".to_string())?;
-    if is_new_tab_url(&url) {
+    if is_internal_url(&url) {
         return show_internal_tab(&app, &window, &state, &tab_id, previous_active);
     }
 
@@ -1748,7 +1912,7 @@ async fn navigate_tab(
         .map_err(|_| "Sekme durumu kullanılamıyor.".to_string())?
         .clone();
 
-    if is_new_tab_url(&url) {
+    if is_internal_url(&url) {
         return show_internal_tab(&app, &window, &state, &tab_id, previous_active);
     }
 
@@ -1839,6 +2003,7 @@ pub fn run() {
             close_tab,
             history_tab,
             sync_active_webview_bounds,
+            resize_gemini_panel,
             dispatch_browser_shortcut,
             open_find_bar,
             escape_page_action,
@@ -1897,6 +2062,7 @@ pub fn run() {
                         ) = active_webview_layout(&state);
                         update_webview_bounds(
                             &app_handle,
+                            &state,
                             active_tab,
                             is_internal,
                             scratchpad_open,
@@ -1922,6 +2088,7 @@ pub fn run() {
                     ) = active_webview_layout(&state);
                     update_webview_bounds(
                         &app_handle,
+                        &state,
                         active_tab,
                         is_internal,
                         scratchpad_open,
@@ -1942,8 +2109,22 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::ddm_download_link;
+    use super::{clamped_gemini_panel_width, ddm_download_link, is_internal_url};
     use url::Url;
+
+    #[test]
+    fn internal_pages_are_recognized_without_allowing_unknown_schemes() {
+        assert!(is_internal_url("droothe://settings"));
+        assert!(is_internal_url("DROOTHE://history/"));
+        assert!(!is_internal_url("droothe://unknown"));
+        assert!(!is_internal_url("https://example.com"));
+    }
+
+    #[test]
+    fn gemini_panel_width_is_limited_to_half_the_window() {
+        assert_eq!(clamped_gemini_panel_width(900.0, 1200.0), 600.0);
+        assert_eq!(clamped_gemini_panel_width(100.0, 1200.0), 260.0);
+    }
 
     #[test]
     fn ddm_download_link_encodes_the_source_url() {
