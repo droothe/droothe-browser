@@ -16,6 +16,8 @@ const SCRATCHPAD_WIDTH: f64 = 360.0;
 const GEMINI_PANEL_WIDTH: f64 = 360.0;
 const GEMINI_PANEL_MIN_WIDTH: f64 = 260.0;
 const GEMINI_PANEL_LABEL: &str = "gemini-panel";
+const GEMINI_RESIZER_LABEL: &str = "gemini-resizer";
+const GEMINI_RESIZER_WIDTH: f64 = 14.0;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -360,6 +362,7 @@ fn sync_gemini_panel_webview(
 
     if let Some(webview) = app.get_webview(GEMINI_PANEL_LABEL) {
         update_gemini_panel_bounds(app, state, open, window_width, window_height)?;
+        sync_gemini_resizer_webview(app, window, state, open)?;
         if focus {
             webview
                 .set_focus()
@@ -369,7 +372,7 @@ fn sync_gemini_panel_webview(
     }
 
     if !open {
-        return Ok(());
+        return sync_gemini_resizer_webview(app, window, state, false);
     }
 
     let url = Url::parse("https://gemini.google.com/")
@@ -386,92 +389,6 @@ fn sync_gemini_panel_webview(
   }
 }, true);"#;
     let sharing_script = gemini_sharing_initialization_script();
-    let resize_script = r#"(() => {
-  const id = "__droothe_gemini_resize_handle";
-  const install = () => {
-    if (!document.body || document.getElementById(id)) return;
-    const handle = document.createElement("div");
-    handle.id = id;
-    handle.setAttribute("role", "separator");
-    handle.setAttribute("aria-label", "Resize Gemini panel");
-    handle.style.cssText = "position:fixed;right:0;top:0;bottom:0;width:14px;z-index:2147483647;cursor:col-resize;touch-action:none;background:linear-gradient(90deg,transparent 5px,#ffffff35 5px,#ffffff35 7px,transparent 7px)";
-    let queuedWidth = null;
-    let resizeInFlight = false;
-    let frame = 0;
-    const flushResize = async () => {
-      if (resizeInFlight || queuedWidth === null) return;
-      resizeInFlight = true;
-      const width = queuedWidth;
-      queuedWidth = null;
-      try {
-        const invoke = window.__TAURI_INTERNALS__?.invoke;
-        if (typeof invoke !== "function") throw new Error("Gemini panel resize is unavailable.");
-        await invoke("resize_gemini_panel", { width: Math.round(width) });
-      } catch (error) {
-        console.error("Could not resize Gemini panel:", error);
-      } finally {
-        resizeInFlight = false;
-        if (queuedWidth !== null) void flushResize();
-      }
-    };
-    const queueResize = (width, immediate = false) => {
-      queuedWidth = width;
-      if (frame) {
-        cancelAnimationFrame(frame);
-        frame = 0;
-      }
-      if (immediate) {
-        void flushResize();
-      } else {
-        frame = requestAnimationFrame(() => {
-          frame = 0;
-          void flushResize();
-        });
-      }
-    };
-    handle.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const pointerId = event.pointerId;
-      handle.setPointerCapture(pointerId);
-      const startX = event.clientX;
-      const startWidth = document.documentElement.clientWidth;
-      const previousCursor = document.documentElement.style.cursor;
-      const previousUserSelect = document.documentElement.style.userSelect;
-      document.documentElement.style.cursor = "col-resize";
-      document.documentElement.style.userSelect = "none";
-      let dragging = true;
-      const move = (moveEvent) => {
-        if (moveEvent.pointerId !== pointerId) return;
-        queueResize(startWidth + moveEvent.clientX - startX);
-      };
-      const stop = (stopEvent) => {
-        if (!dragging || stopEvent.pointerId !== pointerId) return;
-        dragging = false;
-        handle.removeEventListener("pointermove", move);
-        handle.removeEventListener("pointerup", stop);
-        handle.removeEventListener("pointercancel", stop);
-        handle.removeEventListener("lostpointercapture", stop);
-        if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
-        if (frame) cancelAnimationFrame(frame);
-        document.documentElement.style.cursor = previousCursor;
-        document.documentElement.style.userSelect = previousUserSelect;
-        queueResize(startWidth + stopEvent.clientX - startX, true);
-      };
-      handle.addEventListener("pointermove", move);
-      handle.addEventListener("pointerup", stop);
-      handle.addEventListener("pointercancel", stop);
-      handle.addEventListener("lostpointercapture", stop);
-    });
-    document.body.appendChild(handle);
-  };
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", install, { once: true });
-  } else {
-    install();
-  }
-})();"#;
     let private_mode = *state
         .private_mode
         .lock()
@@ -482,7 +399,6 @@ fn sync_gemini_panel_webview(
                 .incognito(private_mode)
                 .initialization_script(shortcut_script)
                 .initialization_script(sharing_script)
-                .initialization_script(resize_script)
                 .on_page_load(move |_, payload| {
                     if !matches!(payload.event(), PageLoadEvent::Finished) {
                         return;
@@ -511,6 +427,8 @@ fn sync_gemini_panel_webview(
         )
         .map_err(|error| format!("Gemini side panel could not be created: {error}"))?;
 
+    sync_gemini_resizer_webview(app, window, state, true)?;
+
     if focus {
         app.get_webview(GEMINI_PANEL_LABEL)
             .ok_or_else(|| "Gemini side panel webview was not created.".to_string())?
@@ -518,6 +436,73 @@ fn sync_gemini_panel_webview(
             .map_err(|error| format!("Gemini side panel could not be focused: {error}"))?;
     }
     Ok(())
+}
+
+fn sync_gemini_resizer_webview(
+    app: &AppHandle,
+    window: &Window,
+    state: &BrowserState,
+    open: bool,
+) -> Result<(), String> {
+    let (window_width, window_height) = logical_window_dimensions(window)?;
+    let Some(resizer) = app.get_webview(GEMINI_RESIZER_LABEL) else {
+        if !open {
+            return Ok(());
+        }
+
+        let panel_width = current_gemini_panel_width(state, window_width);
+        let toolbar_height = toolbar_height(state);
+        let position = LogicalPosition::new(
+            (panel_width - GEMINI_RESIZER_WIDTH).max(0.0),
+            toolbar_height,
+        );
+        let size = LogicalSize::new(
+            GEMINI_RESIZER_WIDTH,
+            (window_height - toolbar_height).max(1.0),
+        );
+        let initialization_script =
+            format!("window.__DROOTHE_GEMINI_PANEL_WIDTH__ = {panel_width};");
+        window
+            .add_child(
+                WebviewBuilder::new(
+                    GEMINI_RESIZER_LABEL,
+                    WebviewUrl::App("gemini-resizer.html".into()),
+                )
+                .transparent(true)
+                .initialization_script(&initialization_script),
+                position,
+                size,
+            )
+            .map_err(|error| format!("Gemini resize handle could not be created: {error}"))?;
+        return Ok(());
+    };
+
+    if !open {
+        return resizer
+            .hide()
+            .map_err(|error| format!("Gemini resize handle could not be hidden: {error}"));
+    }
+
+    let panel_width = current_gemini_panel_width(state, window_width);
+    let toolbar_height = toolbar_height(state);
+    let position = LogicalPosition::new(
+        (panel_width - GEMINI_RESIZER_WIDTH).max(0.0),
+        toolbar_height,
+    );
+    let size = LogicalSize::new(
+        GEMINI_RESIZER_WIDTH,
+        (window_height - toolbar_height).max(1.0),
+    );
+    resizer
+        .set_position(position)
+        .and_then(|_| resizer.set_size(size))
+        .and_then(|_| resizer.show())
+        .and_then(|_| {
+            resizer.eval(format!(
+                "window.__DROOTHE_GEMINI_PANEL_WIDTH__ = {panel_width};"
+            ))
+        })
+        .map_err(|error| format!("Gemini resize handle bounds could not be updated: {error}"))
 }
 
 fn gemini_sharing_initialization_script() -> &'static str {
@@ -2486,6 +2471,11 @@ fn update_webview_bounds(
     {
         eprintln!("{error}");
     }
+    if let Some(window) = app.get_window("main") {
+        if let Err(error) = sync_gemini_resizer_webview(app, &window, state, gemini_panel_open) {
+            eprintln!("{error}");
+        }
+    }
 
     if !is_internal {
         if let Some(tab_id) = tab_id {
@@ -2736,6 +2726,7 @@ fn resize_gemini_panel(
     app: AppHandle,
     state: State<'_, BrowserState>,
     width: f64,
+    final_update: Option<bool>,
 ) -> Result<f64, String> {
     if !width.is_finite() {
         return Err("Gemini panel genişliği geçersiz.".into());
@@ -2756,6 +2747,7 @@ fn resize_gemini_panel(
         .lock()
         .map_err(|_| "Gemini panel state is unavailable.".to_string())?;
     update_gemini_panel_bounds(&app, &state, panel_open, window_width, window_height)?;
+    let final_update = final_update.unwrap_or(true);
 
     let active_tab = state
         .active_tab
@@ -2802,8 +2794,11 @@ fn resize_gemini_panel(
             }
         }
     }
-    app.emit("gemini-panel-width-updated", width)
-        .map_err(|error| format!("Gemini panel genişliği gönderilemedi: {error}"))?;
+    if final_update {
+        sync_gemini_resizer_webview(&app, &window, &state, panel_open)?;
+        app.emit("gemini-panel-width-updated", width)
+            .map_err(|error| format!("Gemini panel genişliği gönderilemedi: {error}"))?;
+    }
     Ok(width)
 }
 
