@@ -58,6 +58,31 @@ struct GeminiPageContext {
     text: String,
 }
 
+fn parse_gemini_page_context_result(
+    result: &str,
+    page_url: &Url,
+) -> Result<GeminiPageContext, String> {
+    let value = serde_json::from_str::<serde_json::Value>(result)
+        .map_err(|error| format!("Active page context could not be parsed: {error}"))?;
+    let value = match value {
+        serde_json::Value::String(json) => serde_json::from_str(&json)
+            .map_err(|error| format!("Active page context could not be parsed: {error}"))?,
+        value => value,
+    };
+    let mut context = serde_json::from_value::<GeminiPageContext>(value)
+        .map_err(|error| format!("Active page context could not be parsed: {error}"))?;
+
+    context.url = parse_web_url(page_url.as_str())?.to_string();
+    if context.title.trim().is_empty()
+        && context.selection.trim().is_empty()
+        && context.text.trim().is_empty()
+    {
+        return Err("Active page returned no title, selection, or text.".into());
+    }
+
+    Ok(context)
+}
+
 #[cfg(windows)]
 struct SendableIStream(usize);
 
@@ -666,7 +691,8 @@ fn gemini_sharing_initialization_script() -> &'static str {
       return icon?.closest("button") || null;
     };
     const contextBlock = (context = window.__DROOTHE_ACTIVE_PAGE_CONTEXT__) => {
-      if (!context || context.unavailable) return "";
+      if (!context || context.unavailable || !context.url ||
+          (!context.title && !context.selection && !context.text)) return "";
       return `[Aktif Sekme Bağlamı]\nBaşlık: ${context.title || ""}\nURL: ${context.url || ""}\nSeçili metin: ${context.selection || ""}\nSayfa metni: ${(context.text || "").slice(0,8000)}\n\n`;
     };
     const prependContext = (editor, context) => {
@@ -697,6 +723,8 @@ fn gemini_sharing_initialization_script() -> &'static str {
       if (!window.__DROOTHE_LIVE_TRACKING__ || sending) return;
       const context = window.__DROOTHE_ACTIVE_PAGE_CONTEXT__;
       if (!context || !prependContext(editor, context)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
         setStatus("Etkin sekme bağlamı alınamadı.");
         return;
       }
@@ -780,26 +808,18 @@ fn refresh_gemini_live_context(app: AppHandle) -> Result<(), String> {
     let page = app
         .get_webview(&tab_label(&active_tab)?)
         .ok_or_else(|| "The active page webview could not be found.".to_string())?;
-    let script = r#"JSON.stringify({
-  title: document.title || "",
-  url: location.href || "",
-  selection: window.getSelection()?.toString() || "",
-  text: (document.body?.innerText || "").slice(0, 8000)
-})"#;
+    let page_url = page
+        .url()
+        .map_err(|error| format!("Active page URL could not be read: {error}"))?;
+    let script = r#"(() => ({
+  title: String(document.title || document.querySelector("title")?.textContent || ""),
+  url: String(location.href || document.URL || ""),
+  selection: String(window.getSelection()?.toString() || ""),
+  text: String(document.body?.innerText || document.documentElement?.innerText || document.body?.textContent || "").slice(0, 8000)
+}))()"#;
     let app_handle = app.clone();
     let expected_tab_id = active_tab.clone();
     page.eval_with_callback(script, move |result| {
-        let json = match serde_json::from_str::<String>(&result) {
-            Ok(value) => value,
-            Err(_) => result,
-        };
-        let context = match serde_json::from_str::<GeminiPageContext>(&json) {
-            Ok(context) => context,
-            Err(error) => {
-                eprintln!("Gemini page context could not be parsed: {error}");
-                return;
-            }
-        };
         let state = app_handle.state::<BrowserState>();
         let still_active = state
             .active_tab
@@ -818,6 +838,27 @@ fn refresh_gemini_live_context(app: AppHandle) -> Result<(), String> {
             Some(webview) => webview,
             None => {
                 eprintln!("Gemini context update skipped because its panel is closed.");
+                return;
+            }
+        };
+        let context = match parse_gemini_page_context_result(&result, &page_url) {
+            Ok(context) => context,
+            Err(error) => {
+                eprintln!("Gemini page context could not be parsed: {error}");
+                let message = "Etkin sekme bağlamı alınamadı.";
+                match serde_json::to_string(message) {
+                    Ok(payload) => {
+                        if let Err(error) = gemini.eval(format!(
+                            "window.__DROOTHE_SET_CONTEXT__?.({{unavailable:{payload}}});"
+                        )) {
+                            eprintln!("Gemini context error could not be delivered: {error}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Gemini context error could not be serialized: {error}")
+                    }
+                }
+                set_gemini_share_status(&app_handle, message);
                 return;
             }
         };
@@ -842,12 +883,15 @@ async fn read_gemini_page_context(
     let page = app
         .get_webview(&tab_label(active_tab)?)
         .ok_or_else(|| "The active page webview could not be found.".to_string())?;
-    let script = r#"JSON.stringify({
-  title: document.title || "",
-  url: location.href || "",
-  selection: window.getSelection()?.toString() || "",
-  text: (document.body?.innerText || "").slice(0, 8000)
-})"#;
+    let page_url = page
+        .url()
+        .map_err(|error| format!("Active page URL could not be read: {error}"))?;
+    let script = r#"(() => ({
+  title: String(document.title || document.querySelector("title")?.textContent || ""),
+  url: String(location.href || document.URL || ""),
+  selection: String(window.getSelection()?.toString() || ""),
+  text: String(document.body?.innerText || document.documentElement?.innerText || document.body?.textContent || "").slice(0, 8000)
+}))()"#;
     let (sender, receiver) = std::sync::mpsc::channel();
     page.eval_with_callback(script, move |result| {
         let _ = sender.send(result);
@@ -860,9 +904,7 @@ async fn read_gemini_page_context(
     .await
     .map_err(|error| format!("Active page context request failed: {error}"))?
     .map_err(|error| format!("Active page context request timed out: {error}"))?;
-    let json = serde_json::from_str::<String>(&result).unwrap_or(result);
-    let context = serde_json::from_str::<GeminiPageContext>(&json)
-        .map_err(|error| format!("Active page context could not be parsed: {error}"))?;
+    let context = parse_gemini_page_context_result(&result, &page_url)?;
 
     let state = app.state::<BrowserState>();
     let still_active = state
@@ -3142,7 +3184,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamped_gemini_panel_width, ddm_download_link, is_internal_url};
+    use super::{
+        clamped_gemini_panel_width, ddm_download_link, is_internal_url,
+        parse_gemini_page_context_result,
+    };
     use url::Url;
 
     #[test]
@@ -3166,5 +3211,41 @@ mod tests {
             ddm_download_link(&url),
             "ddm://download?url=https%3A%2F%2Fexample.com%2Ffile%3Fa%3D1%26b%3Dtwo"
         );
+    }
+
+    #[test]
+    fn gemini_page_context_uses_the_native_url() {
+        let native_url = Url::parse("https://example.com/page").expect("valid URL");
+        let context = parse_gemini_page_context_result(
+            r#"{"title":"Example","url":"","selection":"","text":"Page content"}"#,
+            &native_url,
+        )
+        .expect("valid page context");
+
+        assert_eq!(context.title, "Example");
+        assert_eq!(context.url, "https://example.com/page");
+        assert_eq!(context.text, "Page content");
+    }
+
+    #[test]
+    fn gemini_page_context_accepts_a_json_encoded_result() {
+        let native_url = Url::parse("https://example.com/page").expect("valid URL");
+        let result = serde_json::to_string(
+            r#"{"title":"Example","url":"https://example.com/page","selection":"","text":"Page content"}"#,
+        )
+        .expect("JSON string");
+
+        assert!(parse_gemini_page_context_result(&result, &native_url).is_ok());
+    }
+
+    #[test]
+    fn gemini_page_context_rejects_empty_page_data() {
+        let native_url = Url::parse("https://example.com/page").expect("valid URL");
+
+        assert!(parse_gemini_page_context_result(
+            r#"{"title":"","url":"","selection":"","text":""}"#,
+            &native_url,
+        )
+        .is_err());
     }
 }
