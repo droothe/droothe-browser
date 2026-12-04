@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   Bookmark,
   Check,
@@ -49,6 +50,7 @@ export default function ImportBrowserModal({
   const [detecting, setDetecting] = useState(false);
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState<BrowserImportResponse | null>(null);
+  const [cookieReceiverStatus, setCookieReceiverStatus] = useState("");
 
   const [optBookmarks, setOptBookmarks] = useState(true);
   const [optCookies, setOptCookies] = useState(true);
@@ -84,6 +86,47 @@ export default function ImportBrowserModal({
     setHistory(loadImportedHistory());
     void refreshBrowsers();
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+
+    void listen<number>("cookies-imported", (event) => {
+      setResult((current) => {
+        const summary = current ?? {
+          browserName: "",
+          profileName: "",
+          bookmarks: [],
+          passwords: [],
+          history: [],
+          cookiesImported: 0,
+          cookiesSkipped: 0,
+          cookiesAppBound: 0,
+          passwordsAppBound: 0,
+          warnings: [],
+        };
+        const warning = "Eklenti üzerinden çerezler aktarıldı";
+        return {
+          ...summary,
+          cookiesImported: event.payload,
+          warnings: summary.warnings.includes(warning)
+            ? summary.warnings
+            : [...summary.warnings, warning],
+        };
+      });
+    })
+      .then((stopListening) => {
+        if (cancelled) stopListening();
+        else unlisten = stopListening;
+      })
+      .catch((reason) => onError(String(reason)));
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [open, onError]);
 
   const selectedBrowser = useMemo(
     () => browsers.find((b) => b.id === selectedId) ?? null,
@@ -163,6 +206,17 @@ export default function ImportBrowserModal({
       onError(String(reason));
     } finally {
       setImporting(false);
+    }
+  }
+
+  async function handleStartCookieReceiver() {
+    try {
+      await invoke("start_cookie_receiver");
+      setCookieReceiverStatus(
+        "127.0.0.1:48921 dinleniyor... Brave/Chrome'da eklenti ikonuna tıklayın.",
+      );
+    } catch (reason) {
+      onError(String(reason));
     }
   }
 
@@ -380,10 +434,27 @@ export default function ImportBrowserModal({
                 {importing ? "Veriler çözülüyor ve aktarılıyor..." : "Seçili Verileri İçe Aktar"}
               </button>
 
+              <button
+                type="button"
+                onClick={() => void handleStartCookieReceiver()}
+                className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-omnibox)] text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <Cookie size={14} />
+                Eklenti ile Çerezleri Aktar
+              </button>
+
+              {cookieReceiverStatus && (
+                <p className="text-center text-[11px] text-[var(--text-secondary)]">
+                  {cookieReceiverStatus}
+                </p>
+              )}
+
               {result && (
                 <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs">
                   <div className="font-semibold text-emerald-400">
-                    {result.browserName} ({result.profileName}) aktarımı tamamlandı
+                    {result.browserName
+                      ? `${result.browserName} (${result.profileName}) aktarımı tamamlandı`
+                      : "Eklenti üzerinden çerez aktarımı tamamlandı"}
                   </div>
                   <div className="grid grid-cols-2 gap-1.5 text-[var(--text-secondary)] sm:grid-cols-4">
                     <div>Yer imi: {result.bookmarks.length}</div>
