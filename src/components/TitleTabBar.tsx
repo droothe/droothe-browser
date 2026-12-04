@@ -18,6 +18,7 @@ type TitleTabBarProps = {
   onActivate: (tab: BrowserTab) => void;
   onClose: (tabId: string) => void;
   onCreate: () => void;
+  onReorder: (fromTabId: string, toTabId: string) => void;
   onError: (message: string) => void;
 };
 
@@ -51,12 +52,16 @@ export default function TitleTabBar({
   onActivate,
   onClose,
   onCreate,
+  onReorder,
   onError,
 }: TitleTabBarProps) {
   const [maximized, setMaximized] = useState(false);
-  const [closingTabIds, setClosingTabIds] = useState<Set<string>>(() => new Set());
+  const [closingTabIds, setClosingTabIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const closeTimers = useRef(new Map<string, number>());
   const tabsRef = useRef(tabs);
+  const dragTabId = useRef<string | null>(null);
   tabsRef.current = tabs;
 
   useEffect(() => {
@@ -67,18 +72,21 @@ export default function TitleTabBar({
       .isMaximized()
       .then(setMaximized)
       .catch((reason) => onError(String(reason)));
-    void currentWindow.onResized(() => {
-      void currentWindow
-        .isMaximized()
-        .then(setMaximized)
-        .catch((reason) => onError(String(reason)));
-    }).then((stopListening) => {
-      if (cancelled) {
-        stopListening();
-      } else {
-        unlisten = stopListening;
-      }
-    }).catch((reason) => onError(String(reason)));
+    void currentWindow
+      .onResized(() => {
+        void currentWindow
+          .isMaximized()
+          .then(setMaximized)
+          .catch((reason) => onError(String(reason)));
+      })
+      .then((stopListening) => {
+        if (cancelled) {
+          stopListening();
+        } else {
+          unlisten = stopListening;
+        }
+      })
+      .catch((reason) => onError(String(reason)));
 
     return () => {
       cancelled = true;
@@ -150,6 +158,34 @@ export default function TitleTabBar({
               <div
                 key={tab.id}
                 data-active={active}
+                draggable
+                onDragStart={(event) => {
+                  dragTabId.current = tab.id;
+                  event.dataTransfer.effectAllowed = "move";
+                  event.dataTransfer.setData("text/plain", tab.id);
+                }}
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = "move";
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  const fromTabId =
+                    dragTabId.current ||
+                    event.dataTransfer.getData("text/plain");
+                  if (fromTabId && fromTabId !== tab.id)
+                    onReorder(fromTabId, tab.id);
+                  dragTabId.current = null;
+                }}
+                onDragEnd={() => {
+                  dragTabId.current = null;
+                }}
+                onAuxClick={(event) => {
+                  if (event.button === 1) {
+                    event.preventDefault();
+                    closeTab(tab.id);
+                  }
+                }}
                 className={`tab-item group relative flex h-8 min-w-[120px] max-w-[220px] flex-1 cursor-pointer items-center gap-2 rounded-t-lg px-3 text-xs ${
                   active
                     ? "bg-[var(--bg-surface)] text-[var(--text-primary)] before:absolute before:inset-x-0 before:top-0 before:h-0.5 before:rounded-t-lg before:bg-[var(--accent-primary)]"
@@ -159,7 +195,9 @@ export default function TitleTabBar({
                 title={tab.url}
               >
                 <TabFavicon key={tab.url} url={tab.url} />
-                <span className="min-w-0 flex-1 truncate font-medium">{tab.title}</span>
+                <span className="min-w-0 flex-1 truncate font-medium">
+                  {tab.title}
+                </span>
                 <button
                   type="button"
                   aria-label="Close tab"
@@ -185,7 +223,11 @@ export default function TitleTabBar({
           >
             <Plus size={16} />
           </button>
-          <div data-tauri-drag-region className="h-full min-w-4 flex-1" aria-hidden="true" />
+          <div
+            data-tauri-drag-region
+            className="h-full min-w-4 flex-1"
+            aria-hidden="true"
+          />
         </div>
       </div>
 
