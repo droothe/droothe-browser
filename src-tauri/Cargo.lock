@@ -804,6 +804,7 @@ dependencies = [
  "tauri-build",
  "ureq",
  "url",
+ "webview2-com",
  "windows",
 ]
 
