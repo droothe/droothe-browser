@@ -127,7 +127,7 @@ export default function NavigationBar({
               data-omnibox
               aria-invalid={Boolean(error)}
               title={error || undefined}
-              className="h-full min-w-0 flex-1 bg-transparent font-mono text-[13px] text-[var(--text-primary)] outline-none placeholder:font-sans placeholder:text-[var(--text-muted)]"
+              className="h-full min-w-0 flex-1 bg-transparent font-sans text-[13px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             />
             {error && (
               <span className="mr-1 max-w-36 truncate text-[10px] text-rose-400" title={error}>
