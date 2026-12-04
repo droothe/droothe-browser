@@ -1927,7 +1927,10 @@ struct ShieldsStatusUpdated {
 #[tauri::command]
 fn export_all_cookies(app: AppHandle) -> Result<Vec<SerializableCookie>, String> {
     let mut cookies = Vec::new();
-    for webview in app.webviews().into_values() {
+    for (label, webview) in app.webviews() {
+        if !label.starts_with("tab-") {
+            continue;
+        }
         let webview_cookies = webview
             .cookies()
             .map_err(|error| format!("Çerezler okunamadı: {error}"))?;
