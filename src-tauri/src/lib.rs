@@ -420,13 +420,19 @@ fn sync_gemini_panel_webview(
         .map_err(|error| format!("Invalid Gemini URL: {error}"))?;
     let page_load_app = app.clone();
     let shortcut_script = r#"document.addEventListener("keydown", (event) => {
-  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.key.toLowerCase() !== "g") return;
+  let shortcut;
+  if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key.toLowerCase() === "g") {
+    shortcut = "toggle-gemini-panel";
+  } else if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === ",") {
+    shortcut = "settings";
+  }
+  if (!shortcut) return;
   event.preventDefault();
   event.stopPropagation();
   const invoke = window.__TAURI_INTERNALS__?.invoke;
   if (typeof invoke === "function") {
-    void invoke("dispatch_browser_shortcut", { tabId: "", shortcut: "toggle-gemini-panel" })
-      .catch((error) => console.error("Gemini panel shortcut failed:", error));
+    void invoke("dispatch_browser_shortcut", { tabId: "", shortcut })
+      .catch((error) => console.error("Browser panel shortcut failed:", error));
   }
 }, true);"#;
     let sharing_script = gemini_sharing_initialization_script();
@@ -795,6 +801,25 @@ fn gemini_sharing_initialization_script() -> &'static str {
       };
       requestAnimationFrame(() => requestAnimationFrame(send));
     };
+    document.addEventListener("keydown", (event) => {
+      const scratchpadShortcut =
+        (event.key === '"' && !event.altKey && !event.ctrlKey && !event.metaKey) ||
+        (event.code === "Backquote" && !event.shiftKey && !event.altKey &&
+          !event.ctrlKey && !event.metaKey);
+      const isTypingTarget = event.composedPath().some((target) =>
+        target instanceof Element &&
+        target.matches('input, textarea, select, [contenteditable="true"]')
+      );
+      if (!scratchpadShortcut || isTypingTarget) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const invoke = window.__TAURI_INTERNALS__?.invoke;
+      if (typeof invoke === "function") {
+        void invoke("dispatch_browser_shortcut", {
+          tabId: "", shortcut: "toggle-scratchpad"
+        }).catch((error) => console.error("Scratchpad shortcut failed:", error));
+      }
+    }, true);
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" || event.shiftKey || !window.__DROOTHE_LIVE_TRACKING__) return;
       const editor = findEditor(event.target, event);
@@ -1291,8 +1316,15 @@ fn create_tab_webview(
     const key = event.key.toLowerCase();
     const modifier = event.ctrlKey || event.metaKey;
     const target = event.target;
-    const isTypingTarget = target instanceof Element
-      && target.closest('input, textarea, select, [contenteditable="true"]') !== null;
+    const isTypingTarget = event.composedPath().some((element) =>
+      element instanceof Element &&
+      element.matches('input, textarea, select, [contenteditable="true"]')
+    ) || (target instanceof Element &&
+      target.closest('input, textarea, select, [contenteditable="true"]') !== null);
+    const scratchpadShortcut =
+      (event.key === '"' && !event.altKey && !event.ctrlKey && !event.metaKey) ||
+      (event.code === "Backquote" && !event.shiftKey && !event.altKey &&
+        !event.ctrlKey && !event.metaKey);
     let shortcut;
     if (menuSequence === "file" && key === "x") { shortcut = "close-window"; menuSequence = ""; }
     else if (menuSequence === "window" && key === "n") { shortcut = "minimize-window"; menuSequence = ""; }
@@ -1316,6 +1348,7 @@ fn create_tab_webview(
     else if (modifier && !event.shiftKey && key === "n") shortcut = "new-window";
     else if (modifier && !event.shiftKey && key === "h") shortcut = "history";
     else if (modifier && !event.shiftKey && key === "j") shortcut = "downloads";
+    else if (modifier && !event.shiftKey && key === ",") shortcut = "settings";
     else if (modifier && !event.shiftKey && key === "d") shortcut = "bookmark";
     else if (modifier && !event.shiftKey && key === "f") shortcut = "find";
     else if (modifier && !event.shiftKey && (key === "k" || key === "e" || key === "l")) shortcut = "focus-address";
@@ -1343,7 +1376,7 @@ fn create_tab_webview(
     else if (event.key === "F6" && !modifier) shortcut = "focus-address";
     else if (modifier && !event.shiftKey && key === "l") shortcut = "focus-address";
     else if (event.altKey && !modifier && !event.shiftKey && key === "d") shortcut = "focus-address";
-    else if (event.key === '"' && !isTypingTarget) shortcut = "toggle-scratchpad";
+    else if (scratchpadShortcut && !isTypingTarget) shortcut = "toggle-scratchpad";
     else if (modifier && key === "tab") shortcut = event.shiftKey ? "previous-tab" : "next-tab";
     else if (modifier && !event.shiftKey && key === "pagedown") shortcut = "next-tab";
     else if (modifier && !event.shiftKey && key === "pageup") shortcut = "previous-tab";
@@ -2177,6 +2210,7 @@ fn dispatch_browser_shortcut(
             | "devtools"
             | "toggle-scratchpad"
             | "toggle-gemini-panel"
+            | "settings"
             | "next-tab"
             | "previous-tab"
             | "tab-1"
@@ -2198,17 +2232,19 @@ fn dispatch_browser_shortcut(
         .lock()
         .map_err(|_| "Sekme durumu kullanılamıyor.".to_string())?
         .clone();
-    if shortcut != "toggle-gemini-panel" && active_tab.as_deref() != Some(tab_id.as_str()) {
+    let use_active_tab_id = shortcut == "toggle-gemini-panel"
+        || (tab_id.is_empty() && matches!(shortcut.as_str(), "toggle-scratchpad" | "settings"));
+    if !use_active_tab_id && active_tab.as_deref() != Some(tab_id.as_str()) {
         return Ok(());
     }
-    let tab_id = if shortcut == "toggle-gemini-panel" {
+    let tab_id = if use_active_tab_id {
         active_tab.unwrap_or_default()
     } else {
         tab_id
     };
     if matches!(
         shortcut.as_str(),
-        "focus-address" | "find" | "toggle-gemini-panel"
+        "focus-address" | "find" | "toggle-gemini-panel" | "settings"
     ) {
         if let Some(main_webview) = app.get_webview("main") {
             main_webview

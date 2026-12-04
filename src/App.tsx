@@ -32,6 +32,30 @@ const SCRATCHPAD_WIDTH = 360;
 const DEFAULT_GEMINI_PANEL_WIDTH = 360;
 const HISTORY_STORAGE_KEY = "droothe_browser_history";
 const BOOKMARKS_STORAGE_KEY = "droothe_browser_bookmarks";
+const SETTINGS_URL = "droothe://settings";
+
+function isScratchpadShortcut(event: KeyboardEvent) {
+  return (
+    (event.key === '"' &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey) ||
+    (event.code === "Backquote" &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey)
+  );
+}
+
+function isTypingTarget(event: KeyboardEvent) {
+  return event.composedPath().some(
+    (target) =>
+      target instanceof Element &&
+      target.matches('input, textarea, select, [contenteditable="true"]'),
+  );
+}
+
 type ShortcutActions = {
   tabs: BrowserTab[];
   activeId: string | null;
@@ -85,6 +109,8 @@ function App() {
     {},
   );
   const nextId = useRef(1);
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -258,11 +284,13 @@ function App() {
     await invoke("open_tab", { tabId: tab.id, url: tab.url });
   }
 
-  async function createTab() {
+  async function createTab(initialUrl = NEW_TAB_URL) {
     const tab: BrowserTab = {
       id: String(nextId.current++),
-      title: NEW_TAB_TITLE,
-      url: NEW_TAB_URL,
+      title: isNewTabUrl(initialUrl)
+        ? NEW_TAB_TITLE
+        : fallbackTabTitle(initialUrl),
+      url: initialUrl,
     };
     setTabs((current) => [...current, tab]);
     try {
@@ -270,6 +298,19 @@ function App() {
     } catch (reason) {
       setError(String(reason));
     }
+  }
+
+  async function openSettingsTab() {
+    const existing = tabsRef.current.find((tab) => tab.url === SETTINGS_URL);
+    if (existing) {
+      try {
+        await activateTab(existing);
+      } catch (reason) {
+        setError(String(reason));
+      }
+      return;
+    }
+    await createTab(SETTINGS_URL);
   }
 
   async function openFile(file: File) {
@@ -558,7 +599,7 @@ function App() {
           setIsGeminiPanelOpen(false);
           setIsScratchpadOpen(false);
           setIsBookmarksOpen(false);
-          void navigateTo("droothe://settings");
+          void openSettingsTab();
           break;
         case "bookmark":
           actions.bookmark();
@@ -938,11 +979,8 @@ function App() {
         shortcutSequenceRef.current = "window";
       } else if (
         !shortcut &&
-        event.key === '"' &&
-        !(
-          event.target instanceof Element &&
-          event.target.closest('input, textarea, [contenteditable="true"]')
-        )
+        isScratchpadShortcut(event) &&
+        !isTypingTarget(event)
       )
         shortcut = "toggle-scratchpad";
       else if (!shortcut && modifier && key === "tab")
@@ -1222,7 +1260,7 @@ function App() {
             setIsGeminiPanelOpen(false);
             setIsScratchpadOpen(false);
             setIsBookmarksOpen(false);
-            void navigateTo("droothe://settings");
+            void openSettingsTab();
           }}
           onError={handleError}
         />
@@ -1260,7 +1298,8 @@ function App() {
               type="button"
               onClick={() => {
                 setIsBrowserMenuOpen(false);
-                void navigateTo(url);
+                if (url === SETTINGS_URL) void openSettingsTab();
+                else void navigateTo(url);
               }}
               className="block w-full rounded-lg px-3 py-2 text-left text-xs hover:bg-[var(--bg-hover)]"
             >
