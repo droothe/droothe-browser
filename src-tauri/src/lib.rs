@@ -1,6 +1,6 @@
+mod cookie_importer;
 mod importer;
 mod shields;
-
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use tauri::{
@@ -1859,7 +1859,8 @@ pub fn run() {
             export_all_cookies,
             import_all_cookies,
             detect_installed_browsers,
-            import_browser_data
+            import_browser_data,
+            cookie_importer::start_cookie_receiver
         ])
         .setup(|app| {
             let window = app

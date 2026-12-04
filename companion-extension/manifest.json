@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Droothe Browser Oturum Aktarıcı",
+  "version": "1.0.0",
+  "permissions": ["cookies"],
+  "host_permissions": ["<all_urls>", "http://127.0.0.1:48921/*"],
+  "action": {
+    "default_title": "Tüm Oturumları Droothe Browser'a Aktar"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
