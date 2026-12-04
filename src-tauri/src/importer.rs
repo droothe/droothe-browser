@@ -186,8 +186,8 @@ fn read_chromium_master_key(user_data_dir: &Path) -> Result<Vec<u8>, String> {
     let local_state_path = user_data_dir.join("Local State");
     let raw = fs::read_to_string(&local_state_path)
         .map_err(|error| format!("Local State okunamadı: {error}"))?;
-    let json: Value =
-        serde_json::from_str(&raw).map_err(|error| format!("Local State ayrıştırılamadı: {error}"))?;
+    let json: Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("Local State ayrıştırılamadı: {error}"))?;
 
     let encrypted_key_b64 = json
         .get("os_crypt")
@@ -293,18 +293,27 @@ fn has_any_data(avail: &AvailableData) -> bool {
     avail.bookmarks || avail.cookies || avail.passwords || avail.history
 }
 
-fn detect_chromium_browsers(local_app_data: &Path, roaming_app_data: &Path) -> Vec<DetectedBrowser> {
+fn detect_chromium_browsers(
+    local_app_data: &Path,
+    roaming_app_data: &Path,
+) -> Vec<DetectedBrowser> {
     let specs: &[(&str, &str, PathBuf, bool)] = &[
         (
             "chrome",
             "Google Chrome",
-            local_app_data.join("Google").join("Chrome").join("User Data"),
+            local_app_data
+                .join("Google")
+                .join("Chrome")
+                .join("User Data"),
             false,
         ),
         (
             "edge",
             "Microsoft Edge",
-            local_app_data.join("Microsoft").join("Edge").join("User Data"),
+            local_app_data
+                .join("Microsoft")
+                .join("Edge")
+                .join("User Data"),
             false,
         ),
         (
@@ -412,7 +421,10 @@ fn detect_chromium_browsers(local_app_data: &Path, roaming_app_data: &Path) -> V
 }
 
 fn detect_firefox_browsers(roaming_app_data: &Path) -> Vec<DetectedBrowser> {
-    let profiles_root = roaming_app_data.join("Mozilla").join("Firefox").join("Profiles");
+    let profiles_root = roaming_app_data
+        .join("Mozilla")
+        .join("Firefox")
+        .join("Profiles");
     if !profiles_root.is_dir() {
         return Vec::new();
     }
@@ -482,11 +494,7 @@ pub fn detect_browsers() -> Vec<DetectedBrowser> {
     all
 }
 
-fn collect_chromium_bookmark_node(
-    node: &Value,
-    folder: &str,
-    out: &mut Vec<ImportedBookmark>,
-) {
+fn collect_chromium_bookmark_node(node: &Value, folder: &str, out: &mut Vec<ImportedBookmark>) {
     let node_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let title = node
         .get("name")
@@ -603,8 +611,17 @@ fn import_chromium_cookies(
     let mut app_bound_count = 0usize;
 
     for row_result in rows {
-        let Ok((domain, name, plain_val, enc_val, path, expires_utc, is_secure, is_httponly, samesite)) =
-            row_result
+        let Ok((
+            domain,
+            name,
+            plain_val,
+            enc_val,
+            path,
+            expires_utc,
+            is_secure,
+            is_httponly,
+            samesite,
+        )) = row_result
         else {
             continue;
         };
@@ -648,7 +665,11 @@ fn import_chromium_cookies(
             name,
             value,
             domain,
-            path: if path.is_empty() { "/".to_string() } else { path },
+            path: if path.is_empty() {
+                "/".to_string()
+            } else {
+                path
+            },
             secure: is_secure != 0,
             http_only: is_httponly != 0,
             same_site,
@@ -902,7 +923,11 @@ fn import_firefox_cookies(profile_dir: &Path) -> Result<Vec<SerializableCookie>,
             name,
             value,
             domain,
-            path: if path.is_empty() { "/".to_string() } else { path },
+            path: if path.is_empty() {
+                "/".to_string()
+            } else {
+                path
+            },
             secure: is_secure != 0,
             http_only: is_httponly != 0,
             same_site,

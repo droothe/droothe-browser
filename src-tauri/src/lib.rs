@@ -40,7 +40,56 @@ struct BrowserState {
     gemini_panel_width: Mutex<f64>,
     right_panel_open: Mutex<bool>,
     bookmarks_bar_open: Mutex<bool>,
+    gemini_live_tracking: Mutex<bool>,
     devtools_open: Mutex<bool>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiPageContext {
+    title: String,
+    url: String,
+    selection: String,
+    text: String,
+}
+
+#[cfg(windows)]
+struct SendableIStream(usize);
+
+#[cfg(windows)]
+// WebView2 completes and releases this callback on its UI thread.
+unsafe impl Send for SendableIStream {}
+
+#[cfg(windows)]
+impl SendableIStream {
+    fn from_stream(stream: windows::Win32::System::Com::IStream) -> Self {
+        use windows::core::Interface;
+
+        Self(stream.into_raw() as usize)
+    }
+
+    fn take(mut self) -> windows::Win32::System::Com::IStream {
+        use windows::core::Interface;
+
+        let pointer = self.0 as *mut std::ffi::c_void;
+        self.0 = 0;
+        unsafe { windows::Win32::System::Com::IStream::from_raw(pointer) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SendableIStream {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            use windows::core::Interface;
+
+            unsafe {
+                drop(windows::Win32::System::Com::IStream::from_raw(
+                    self.0 as *mut std::ffi::c_void,
+                ));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -325,6 +374,7 @@ fn sync_gemini_panel_webview(
 
     let url = Url::parse("https://gemini.google.com/")
         .map_err(|error| format!("Invalid Gemini URL: {error}"))?;
+    let page_load_app = app.clone();
     let shortcut_script = r#"document.addEventListener("keydown", (event) => {
   if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.key.toLowerCase() !== "g") return;
   event.preventDefault();
@@ -335,6 +385,7 @@ fn sync_gemini_panel_webview(
       .catch((error) => console.error("Gemini panel shortcut failed:", error));
   }
 }, true);"#;
+    let sharing_script = gemini_sharing_initialization_script();
     let resize_script = r#"(() => {
   const id = "__droothe_gemini_resize_handle";
   const install = () => {
@@ -391,7 +442,31 @@ fn sync_gemini_panel_webview(
             WebviewBuilder::new(GEMINI_PANEL_LABEL, WebviewUrl::External(url))
                 .incognito(private_mode)
                 .initialization_script(shortcut_script)
-                .initialization_script(resize_script),
+                .initialization_script(sharing_script)
+                .initialization_script(resize_script)
+                .on_page_load(move |_, payload| {
+                    if !matches!(payload.event(), PageLoadEvent::Finished) {
+                        return;
+                    }
+                    let state = page_load_app.state::<BrowserState>();
+                    let enabled = state
+                        .gemini_live_tracking
+                        .lock()
+                        .map(|enabled| *enabled)
+                        .unwrap_or(false);
+                    if let Some(gemini) = page_load_app.get_webview(GEMINI_PANEL_LABEL) {
+                        if let Err(error) = gemini.eval(format!(
+                            "window.__DROOTHE_SET_TRACKING__?.({enabled});"
+                        )) {
+                            eprintln!("Gemini tracking state could not be restored: {error}");
+                        }
+                    }
+                    if enabled {
+                        if let Err(error) = refresh_gemini_live_context(page_load_app.clone()) {
+                            eprintln!("Gemini context could not be refreshed after panel navigation: {error}");
+                        }
+                    }
+                }),
             position,
             size,
         )
@@ -404,6 +479,541 @@ fn sync_gemini_panel_webview(
             .map_err(|error| format!("Gemini side panel could not be focused: {error}"))?;
     }
     Ok(())
+}
+
+fn gemini_sharing_initialization_script() -> &'static str {
+    r#"(() => {
+  const install = () => {
+    if (!document.body) return;
+    const toolbarId = "__droothe_gemini_share_toolbar";
+    if (document.getElementById(toolbarId)) return;
+    const toolbar = document.createElement("div");
+    toolbar.id = toolbarId;
+    toolbar.style.cssText = "position:fixed;top:8px;right:72px;z-index:2147483647;display:flex;gap:6px;align-items:center;font:12px system-ui,sans-serif";
+    const style = document.createElement("style");
+    style.textContent = `#${toolbarId} button{display:inline-flex;align-items:center;gap:5px;border:1px solid #5f6368;border-radius:8px;padding:6px 9px;background:#202124;color:#e8eaed;font:500 11px system-ui,sans-serif;cursor:pointer;box-shadow:0 2px 8px #0005}#${toolbarId} button:hover{background:#303134}#${toolbarId} button svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}#${toolbarId} button.live-on{border-color:#f97316;color:#fb923c;animation:droothe-live-pulse 1.5s ease-in-out infinite}@keyframes droothe-live-pulse{50%{box-shadow:0 0 0 3px #f9731640,0 2px 8px #0005}}#${toolbarId} span{max-width:180px;color:#fca5a5;font-size:10px}`;
+    document.documentElement.appendChild(style);
+    const screenshot = document.createElement("button");
+    screenshot.type = "button";
+    screenshot.setAttribute("aria-label", "Ekranı Gönder");
+    screenshot.title = "Ekranı Gönder";
+    screenshot.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l1.5-2h7L17 7h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z"/><circle cx="12" cy="13" r="3.5"/></svg><span>Ekranı Gönder</span>`;
+    const live = document.createElement("button");
+    live.type = "button";
+    live.setAttribute("aria-label", "Canlı Takip");
+    live.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.4-6 9.5-6 9.5 6 9.5 6-3.4 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/><path d="M19 3v3m-1.5-1.5h3"/></svg><span>Canlı Takip</span>`;
+    const status = document.createElement("span");
+    status.setAttribute("role", "status");
+    toolbar.append(screenshot, live, status);
+    document.documentElement.appendChild(toolbar);
+
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    const setStatus = (message) => { status.textContent = message; };
+    const setTrackingUi = (enabled) => {
+      window.__DROOTHE_LIVE_TRACKING__ = enabled;
+      sessionStorage.setItem("__DROOTHE_LIVE_TRACKING_ENABLED__", String(enabled));
+      live.classList.toggle("live-on", enabled);
+      live.setAttribute("aria-pressed", String(enabled));
+      live.title = enabled ? "Canlı Takip açık — kapatmak için tıklayın" : "Canlı Takip";
+    };
+    window.__DROOTHE_SET_TRACKING__ = setTrackingUi;
+    window.__DROOTHE_SET_CONTEXT__ = (context) => {
+      window.__DROOTHE_ACTIVE_PAGE_CONTEXT__ = context;
+      window.__DROOTHE_SET_STATUS__?.(context?.unavailable || "");
+    };
+    window.__DROOTHE_SET_STATUS__ = setStatus;
+    window.__DROOTHE_ATTACH_SCREENSHOT__ = async (base64) => {
+      try {
+        const binary = atob(base64);
+        const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+        const file = new File([new Blob([bytes], {type:"image/png"})], "screenshot.png", {type:"image/png"});
+        const editor = findEditor(document.activeElement) || findEditor(null);
+        if (!editor) throw new Error("Gemini mesaj kutusu bulunamadı.");
+        editor.focus();
+        const transfer = new DataTransfer();
+        transfer.items.add(file);
+        const pasted = editor.dispatchEvent(new ClipboardEvent("paste", {
+          bubbles:true, cancelable:true, composed:true, clipboardData:transfer
+        }));
+        const fileInput = findFileInput();
+        if (fileInput) {
+          const files = new DataTransfer();
+          files.items.add(file);
+          fileInput.files = files.files;
+          fileInput.dispatchEvent(new Event("input", {bubbles:true, composed:true}));
+          fileInput.dispatchEvent(new Event("change", {bubbles:true, composed:true}));
+        } else if (!pasted) {
+          throw new Error("Ekran görüntüsü Gemini girişine eklenemedi.");
+        }
+        editor.focus();
+        setStatus("Ekran görüntüsü eklendi");
+        setTimeout(() => setStatus(""), 2500);
+      } catch (error) {
+        setStatus(String(error?.message || error));
+      }
+    };
+    const findDeep = (selector, root = document) => {
+      const found = root.querySelector?.(selector);
+      if (found) return found;
+      for (const element of root.querySelectorAll?.("*") || []) {
+        if (element.shadowRoot) {
+          const nested = findDeep(selector, element.shadowRoot);
+          if (nested) return nested;
+        }
+      }
+      return null;
+    };
+    const findEditor = (target) => {
+      if (target instanceof Element) {
+        const closest = target.closest('[contenteditable="true"],textarea,[role="textbox"]');
+        if (closest) return closest;
+      }
+      return findDeep('rich-textarea [contenteditable="true"],[contenteditable="true"][role="textbox"],[contenteditable="true"],textarea,[role="textbox"]');
+    };
+    const findFileInput = () => findDeep('input[type="file"]');
+    const findSendButton = () => {
+      for (const button of document.querySelectorAll("button")) {
+        const label = [button.getAttribute("aria-label"), button.getAttribute("title"), button.textContent]
+          .filter(Boolean).join(" ");
+        if (/send|submit|gönder/i.test(label)) return button;
+      }
+      const icon = findDeep('[data-mat-icon-name="send"],[data-icon="send"]');
+      return icon?.closest("button") || null;
+    };
+    const contextBlock = (context = window.__DROOTHE_ACTIVE_PAGE_CONTEXT__) => {
+      if (!context || context.unavailable) return "";
+      return `[Aktif Sekme Bağlamı]\nBaşlık: ${context.title || ""}\nURL: ${context.url || ""}\nSeçili metin: ${context.selection || ""}\nSayfa metni: ${(context.text || "").slice(0,8000)}\n\n`;
+    };
+    const prependContext = (editor, context) => {
+      const prefix = contextBlock(context);
+      if (!prefix) return false;
+      const current = "value" in editor ? editor.value : editor.innerText || editor.textContent || "";
+      const clean = current.replace(/^\[Aktif Sekme Bağlamı\][\s\S]*?\n\n/, "");
+      editor.focus();
+      if ("value" in editor) {
+        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(editor), "value")?.set;
+        setter?.call(editor, prefix + clean);
+      } else {
+        editor.innerText = clean;
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        range.collapse(true);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        document.execCommand("insertText", false, prefix);
+      }
+      editor.dispatchEvent(new InputEvent("input", {bubbles:true, composed:true, inputType:"insertText", data:prefix}));
+      return true;
+    };
+    let bypassSend = false;
+    let sending = false;
+    const submitWithContext = (event, editor) => {
+      if (!window.__DROOTHE_LIVE_TRACKING__ || sending) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      sending = true;
+      invoke("sync_gemini_live_context", {enabled:true}).then((context) => {
+        if (!context || !prependContext(editor, context)) {
+          throw new Error("Etkin sekme bağlamı alınamadı.");
+        }
+        window.__DROOTHE_SET_CONTEXT__?.(context);
+        setTimeout(() => {
+          const button = findSendButton();
+          if (button) {
+            bypassSend = true;
+            button.click();
+            setTimeout(() => { bypassSend = false; sending = false; }, 0);
+          } else {
+            editor.dispatchEvent(new KeyboardEvent("keydown", {
+              key:"Enter", code:"Enter", bubbles:true, composed:true, cancelable:true
+            }));
+            sending = false;
+          }
+        }, 0);
+      }).catch((error) => {
+        setStatus(String(error?.message || error));
+        sending = false;
+      });
+    };
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.shiftKey || !window.__DROOTHE_LIVE_TRACKING__) return;
+      const editor = findEditor(event.target);
+      if (editor) submitWithContext(event, editor);
+    }, true);
+    document.addEventListener("click", (event) => {
+      if (bypassSend || !window.__DROOTHE_LIVE_TRACKING__) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const button = event.composedPath().find((element) => element instanceof HTMLButtonElement)
+        || target?.closest("button");
+      if (!button || button === screenshot || button === live) return;
+      const label = [button.getAttribute("aria-label"), button.getAttribute("title"), button.textContent]
+        .filter(Boolean).join(" ");
+      const send = /send|submit|gönder/i.test(label) || button.querySelector('[data-mat-icon-name="send"],[data-icon="send"]');
+      if (!send) return;
+      const editor = findEditor(null);
+      if (editor) submitWithContext(event, editor);
+    }, true);
+    screenshot.addEventListener("click", async () => {
+      if (!invoke) { setStatus("Ekran paylaşımı kullanılamıyor"); return; }
+      setStatus("Ekran görüntüsü alınıyor...");
+      try { await invoke("capture_active_tab_to_gemini"); }
+      catch (error) { setStatus(String(error?.message || error)); }
+    });
+    live.addEventListener("click", async () => {
+      if (!invoke) { setStatus("Canlı takip kullanılamıyor"); return; }
+      const enabled = !window.__DROOTHE_LIVE_TRACKING__;
+      try {
+        await invoke("sync_gemini_live_context", {enabled});
+        setTrackingUi(enabled);
+        setStatus(enabled ? "Canlı Takip açık" : "Canlı Takip kapalı");
+        setTimeout(() => setStatus(""), 2500);
+      } catch (error) {
+        setStatus(String(error?.message || error));
+      }
+    });
+    setTrackingUi(sessionStorage.getItem("__DROOTHE_LIVE_TRACKING_ENABLED__") === "true");
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", install, {once:true});
+  } else {
+    install();
+  }
+})();"#
+}
+
+fn refresh_gemini_live_context(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<BrowserState>();
+    let enabled = *state
+        .gemini_live_tracking
+        .lock()
+        .map_err(|_| "Gemini live tracking state is unavailable.".to_string())?;
+    if !enabled {
+        return Ok(());
+    }
+
+    let active_tab = state
+        .active_tab
+        .lock()
+        .map_err(|_| "Active tab state is unavailable.".to_string())?
+        .clone()
+        .ok_or_else(|| "No active tab is available for Gemini context.".to_string())?;
+    let gemini = app
+        .get_webview(GEMINI_PANEL_LABEL)
+        .ok_or_else(|| "Open the Gemini panel before enabling live context.".to_string())?;
+    if is_internal_active(&state, &active_tab)? {
+        *state
+            .gemini_live_tracking
+            .lock()
+            .map_err(|_| "Gemini live tracking state is unavailable.".to_string())? = false;
+        gemini
+            .eval("window.__DROOTHE_SET_TRACKING__?.(false); window.__DROOTHE_SET_CONTEXT__?.({unavailable:'Canlı Takip dahili tarayıcı sayfalarında kullanılamaz.'});")
+            .map_err(|error| format!("Gemini could not be notified about the internal page: {error}"))?;
+        return Ok(());
+    }
+
+    let page = app
+        .get_webview(&tab_label(&active_tab)?)
+        .ok_or_else(|| "The active page webview could not be found.".to_string())?;
+    let script = r#"JSON.stringify({
+  title: document.title || "",
+  url: location.href || "",
+  selection: window.getSelection()?.toString() || "",
+  text: (document.body?.innerText || "").slice(0, 8000)
+})"#;
+    let app_handle = app.clone();
+    let expected_tab_id = active_tab.clone();
+    page.eval_with_callback(script, move |result| {
+        let json = match serde_json::from_str::<String>(&result) {
+            Ok(value) => value,
+            Err(_) => result,
+        };
+        let context = match serde_json::from_str::<GeminiPageContext>(&json) {
+            Ok(context) => context,
+            Err(error) => {
+                eprintln!("Gemini page context could not be parsed: {error}");
+                return;
+            }
+        };
+        let state = app_handle.state::<BrowserState>();
+        let still_active = state
+            .active_tab
+            .lock()
+            .map(|active| active.as_deref() == Some(expected_tab_id.as_str()))
+            .unwrap_or(false);
+        let still_enabled = state
+            .gemini_live_tracking
+            .lock()
+            .map(|enabled| *enabled)
+            .unwrap_or(false);
+        if !still_active || !still_enabled {
+            return;
+        }
+        let gemini = match app_handle.get_webview(GEMINI_PANEL_LABEL) {
+            Some(webview) => webview,
+            None => {
+                eprintln!("Gemini context update skipped because its panel is closed.");
+                return;
+            }
+        };
+        let payload = match serde_json::to_string(&context) {
+            Ok(payload) => payload,
+            Err(error) => {
+                eprintln!("Gemini page context could not be serialized: {error}");
+                return;
+            }
+        };
+        if let Err(error) = gemini.eval(format!("window.__DROOTHE_SET_CONTEXT__?.({payload});")) {
+            eprintln!("Gemini page context could not be delivered: {error}");
+        }
+    })
+    .map_err(|error| format!("Active page context could not be read: {error}"))
+}
+
+async fn read_gemini_page_context(
+    app: &AppHandle,
+    active_tab: &str,
+) -> Result<GeminiPageContext, String> {
+    let page = app
+        .get_webview(&tab_label(active_tab)?)
+        .ok_or_else(|| "The active page webview could not be found.".to_string())?;
+    let script = r#"JSON.stringify({
+  title: document.title || "",
+  url: location.href || "",
+  selection: window.getSelection()?.toString() || "",
+  text: (document.body?.innerText || "").slice(0, 8000)
+})"#;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    page.eval_with_callback(script, move |result| {
+        let _ = sender.send(result);
+    })
+    .map_err(|error| format!("Active page context could not be read: {error}"))?;
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        receiver.recv_timeout(std::time::Duration::from_secs(5))
+    })
+    .await
+    .map_err(|error| format!("Active page context request failed: {error}"))?
+    .map_err(|error| format!("Active page context request timed out: {error}"))?;
+    let json = serde_json::from_str::<String>(&result).unwrap_or(result);
+    let context = serde_json::from_str::<GeminiPageContext>(&json)
+        .map_err(|error| format!("Active page context could not be parsed: {error}"))?;
+
+    let state = app.state::<BrowserState>();
+    let still_active = state
+        .active_tab
+        .lock()
+        .map_err(|_| "Active tab state is unavailable.".to_string())?
+        .as_deref()
+        == Some(active_tab);
+    let still_enabled = *state
+        .gemini_live_tracking
+        .lock()
+        .map_err(|_| "Gemini live tracking state is unavailable.".to_string())?;
+    if !still_active || !still_enabled {
+        return Err("The active tab changed before its context could be shared.".into());
+    }
+
+    Ok(context)
+}
+
+#[tauri::command]
+async fn sync_gemini_live_context(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<Option<GeminiPageContext>, String> {
+    let state = app.state::<BrowserState>();
+    let active_tab = state
+        .active_tab
+        .lock()
+        .map_err(|_| "Active tab state is unavailable.".to_string())?
+        .clone()
+        .ok_or_else(|| "No active tab is available for Gemini context.".to_string())?;
+    if enabled && is_internal_active(&state, &active_tab)? {
+        return Err("Canlı Takip dahili tarayıcı sayfalarında kullanılamaz.".into());
+    }
+    let gemini = app
+        .get_webview(GEMINI_PANEL_LABEL)
+        .ok_or_else(|| "Canlı Takip için önce Gemini panelini açın.".to_string())?;
+    let update_state = |value| -> Result<(), String> {
+        *state
+            .gemini_live_tracking
+            .lock()
+            .map_err(|_| "Gemini live tracking state is unavailable.".to_string())? = value;
+        Ok(())
+    };
+    update_state(enabled)?;
+    if let Err(error) = gemini.eval(format!("window.__DROOTHE_SET_TRACKING__?.({enabled});")) {
+        update_state(false)?;
+        return Err(format!(
+            "Gemini tracking toggle could not be updated: {error}"
+        ));
+    }
+    let context = if enabled {
+        match read_gemini_page_context(&app, &active_tab).await {
+            Ok(context) => Some(context),
+            Err(error) => {
+                update_state(false)?;
+                if let Err(disable_error) = gemini.eval("window.__DROOTHE_SET_TRACKING__?.(false);")
+                {
+                    eprintln!("Gemini tracking could not be rolled back: {disable_error}");
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(context) = &context {
+        let payload = serde_json::to_string(context)
+            .map_err(|error| format!("Active page context could not be serialized: {error}"))?;
+        gemini
+            .eval(format!("window.__DROOTHE_SET_CONTEXT__?.({payload});"))
+            .map_err(|error| format!("Gemini context could not be updated: {error}"))?;
+    }
+    Ok(context)
+}
+
+#[tauri::command]
+fn capture_active_tab_to_gemini(
+    app: AppHandle,
+    state: State<'_, BrowserState>,
+) -> Result<(), String> {
+    let active_tab = state
+        .active_tab
+        .lock()
+        .map_err(|_| "Active tab state is unavailable.".to_string())?
+        .clone()
+        .ok_or_else(|| "Ekran görüntüsü için etkin sekme bulunamadı.".to_string())?;
+    if is_internal_active(&state, &active_tab)? {
+        return Err("Dahili tarayıcı sayfalarının ekran görüntüsü Gemini'ye gönderilemez.".into());
+    }
+    let tab = app
+        .get_webview(&tab_label(&active_tab)?)
+        .ok_or_else(|| "Etkin sekme webview'ı bulunamadı.".to_string())?;
+    if app.get_webview(GEMINI_PANEL_LABEL).is_none() {
+        return Err("Ekran görüntüsü göndermek için önce Gemini panelini açın.".into());
+    }
+
+    #[cfg(windows)]
+    {
+        use base64::Engine;
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+        use windows::{
+            core::{Error as WindowsError, HRESULT},
+            Win32::{
+                Foundation::HGLOBAL,
+                System::Com::{
+                    StructuredStorage::CreateStreamOnHGlobal, STATFLAG_NONAME, STREAM_SEEK_SET,
+                },
+            },
+        };
+
+        let app_handle = app.clone();
+        tab.with_webview(move |platform| unsafe {
+            let result = (|| -> windows::core::Result<()> {
+                let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+                let controller = platform.controller();
+                let core = controller.CoreWebView2()?;
+                let callback_stream = SendableIStream::from_stream(stream.clone());
+                let callback_app = app_handle.clone();
+                let callback = webview2_com::CapturePreviewCompletedHandler::create(Box::new(
+                    move |capture_result| {
+                        let outcome = (|| -> windows::core::Result<()> {
+                            capture_result?;
+                            let callback_stream = callback_stream.take();
+                            let mut stat = windows::Win32::System::Com::STATSTG::default();
+                            callback_stream.Stat(&mut stat, STATFLAG_NONAME)?;
+                            if stat.cbSize == 0 || stat.cbSize > 30 * 1024 * 1024 {
+                                return Err(WindowsError::new(
+                                    HRESULT(0x8007000D_u32 as i32),
+                                    "Screenshot is empty or exceeds the 30 MB limit.",
+                                ));
+                            }
+                            callback_stream.Seek(0, STREAM_SEEK_SET, None)?;
+                            let mut bytes = vec![0_u8; stat.cbSize as usize];
+                            let mut bytes_read = 0_u32;
+                            callback_stream
+                                .Read(
+                                    bytes.as_mut_ptr().cast(),
+                                    bytes.len() as u32,
+                                    Some(&mut bytes_read),
+                                )
+                                .ok()?;
+                            bytes.truncate(bytes_read as usize);
+                            let encoded =
+                                base64::engine::general_purpose::STANDARD.encode(bytes);
+                            let payload = serde_json::to_string(&encoded).map_err(|error| {
+                                WindowsError::new(
+                                    HRESULT(0x80004005_u32 as i32),
+                                    error.to_string(),
+                                )
+                            })?;
+                            let gemini = callback_app
+                                .get_webview(GEMINI_PANEL_LABEL)
+                                .ok_or_else(|| {
+                                    WindowsError::new(
+                                        HRESULT(0x80004005_u32 as i32),
+                                        "Gemini panel closed before capture finished.",
+                                    )
+                                })?;
+                            gemini
+                                .eval(format!(
+                                    "window.__DROOTHE_ATTACH_SCREENSHOT__?.({payload});"
+                                ))
+                                .map_err(|error| {
+                                    WindowsError::new(
+                                        HRESULT(0x80004005_u32 as i32),
+                                        error.to_string(),
+                                    )
+                                })?;
+                            Ok(())
+                        })();
+                        if let Err(error) = outcome {
+                            let message = error.to_string();
+                            eprintln!("Active tab screenshot capture failed: {message}");
+                            if let Some(gemini) = callback_app.get_webview(GEMINI_PANEL_LABEL) {
+                                if let Ok(message) = serde_json::to_string(&message) {
+                                    if let Err(eval_error) = gemini.eval(format!(
+                                        "window.__DROOTHE_SET_STATUS__?.({message});"
+                                    )) {
+                                        eprintln!("Screenshot error could not be shown in Gemini: {eval_error}");
+                                    }
+                                }
+                            }
+                            return Err(error);
+                        }
+                        Ok(())
+                    },
+                ));
+                core.CapturePreview(
+                    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                    &stream,
+                    &callback,
+                )
+            })();
+            if let Err(error) = result {
+                let message = error.to_string();
+                eprintln!("Active tab screenshot capture failed: {message}");
+                if let Some(gemini) = app_handle.get_webview(GEMINI_PANEL_LABEL) {
+                    if let Ok(message) = serde_json::to_string(&message) {
+                        if let Err(eval_error) = gemini.eval(format!(
+                            "window.__DROOTHE_SET_STATUS__?.({message});"
+                        )) {
+                            eprintln!("Screenshot error could not be shown in Gemini: {eval_error}");
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|error| format!("WebView2 screenshot could not be scheduled: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, tab);
+        Err("Active tab screenshots are currently supported on Windows only.".into())
+    }
 }
 
 fn update_gemini_panel_bounds(
@@ -484,6 +1094,7 @@ fn create_tab_webview(
     let load_tab_id = tab_id.to_string();
     let title_app_handle = app.clone();
     let title_tab_id = tab_id.to_string();
+    let page_load_app_handle = app.clone();
     let download_app_handle = app.clone();
     let shields_app_handle = app.clone();
     let navigation_tab_id = tab_id.to_string();
@@ -693,6 +1304,26 @@ fn create_tab_webview(
                 .on_page_load(move |_, payload| {
                     let loading = matches!(payload.event(), PageLoadEvent::Started);
                     let _ = app_handle.emit("tab-load-state", format!("{load_tab_id}|{loading}"));
+                    if !loading {
+                        let state = page_load_app_handle.state::<BrowserState>();
+                        let is_active = state
+                            .active_tab
+                            .lock()
+                            .map(|active| active.as_deref() == Some(load_tab_id.as_str()))
+                            .unwrap_or(false);
+                        let is_tracking = state
+                            .gemini_live_tracking
+                            .lock()
+                            .map(|enabled| *enabled)
+                            .unwrap_or(false);
+                        if is_active && is_tracking {
+                            if let Err(error) =
+                                refresh_gemini_live_context(page_load_app_handle.clone())
+                            {
+                                eprintln!("Gemini live context could not be refreshed after page load: {error}");
+                            }
+                        }
+                    }
                 }),
             LogicalPosition::new(x, toolbar_height(state)),
             LogicalSize::new(width, height),
@@ -1752,6 +2383,9 @@ fn show_internal_tab(
     )?;
     set_active_tab(state, tab_id.to_string(), true)?;
     raise_active_webview(app, state)?;
+    if let Err(error) = refresh_gemini_live_context(app.clone()) {
+        eprintln!("Gemini live context could not be updated for the internal page: {error}");
+    }
     if gemini_panel_open {
         sync_gemini_panel_webview(app, window, state, true, false)?;
     }
@@ -2193,7 +2827,11 @@ async fn open_tab(
         .and_then(|_| webview.show())
         .map_err(|error| format!("Sekme gösterilemedi: {error}"))?;
     set_active_tab(&state, tab_id, false)?;
-    raise_active_webview(&app, &state)
+    raise_active_webview(&app, &state)?;
+    if let Err(error) = refresh_gemini_live_context(app.clone()) {
+        eprintln!("Gemini live context could not be refreshed after tab activation: {error}");
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2259,7 +2897,11 @@ async fn navigate_tab(
         .and_then(|_| webview.show())
         .map_err(|error| format!("Sekme gösterilemedi: {error}"))?;
     set_active_tab(&state, tab_id, false)?;
-    raise_active_webview(&app, &state)
+    raise_active_webview(&app, &state)?;
+    if let Err(error) = refresh_gemini_live_context(app.clone()) {
+        eprintln!("Gemini live context could not be refreshed after navigation: {error}");
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2307,6 +2949,8 @@ pub fn run() {
             resize_gemini_panel,
             dispatch_browser_shortcut,
             dispatch_browser_link,
+            capture_active_tab_to_gemini,
+            sync_gemini_live_context,
             focus_active_webview,
             open_find_bar,
             escape_page_action,
