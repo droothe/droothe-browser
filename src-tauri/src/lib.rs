@@ -395,36 +395,75 @@ fn sync_gemini_panel_webview(
     handle.setAttribute("role", "separator");
     handle.setAttribute("aria-label", "Resize Gemini panel");
     handle.style.cssText = "position:fixed;right:0;top:0;bottom:0;width:14px;z-index:2147483647;cursor:col-resize;touch-action:none;background:linear-gradient(90deg,transparent 5px,#ffffff35 5px,#ffffff35 7px,transparent 7px)";
-    document.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0 || event.clientX < document.documentElement.clientWidth - 14) return;
+    let queuedWidth = null;
+    let resizeInFlight = false;
+    let frame = 0;
+    const flushResize = async () => {
+      if (resizeInFlight || queuedWidth === null) return;
+      resizeInFlight = true;
+      const width = queuedWidth;
+      queuedWidth = null;
+      try {
+        const invoke = window.__TAURI_INTERNALS__?.invoke;
+        if (typeof invoke !== "function") throw new Error("Gemini panel resize is unavailable.");
+        await invoke("resize_gemini_panel", { width: Math.round(width) });
+      } catch (error) {
+        console.error("Could not resize Gemini panel:", error);
+      } finally {
+        resizeInFlight = false;
+        if (queuedWidth !== null) void flushResize();
+      }
+    };
+    const queueResize = (width, immediate = false) => {
+      queuedWidth = width;
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
+      if (immediate) {
+        void flushResize();
+      } else {
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          void flushResize();
+        });
+      }
+    };
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
       event.preventDefault();
       event.stopPropagation();
-      handle.setPointerCapture(event.pointerId);
+      const pointerId = event.pointerId;
+      handle.setPointerCapture(pointerId);
       const startX = event.clientX;
       const startWidth = document.documentElement.clientWidth;
-      let frame = 0;
-      let requestedWidth = startWidth;
-      const resize = () => {
-        frame = 0;
-        const invoke = window.__TAURI_INTERNALS__?.invoke;
-        if (typeof invoke === "function") {
-          void invoke("resize_gemini_panel", { width: Math.round(requestedWidth) })
-            .catch((error) => console.error("Could not resize Gemini panel:", error));
-        }
-      };
+      const previousCursor = document.documentElement.style.cursor;
+      const previousUserSelect = document.documentElement.style.userSelect;
+      document.documentElement.style.cursor = "col-resize";
+      document.documentElement.style.userSelect = "none";
+      let dragging = true;
       const move = (moveEvent) => {
-        requestedWidth = startWidth + moveEvent.clientX - startX;
-        if (!frame) frame = requestAnimationFrame(resize);
+        if (moveEvent.pointerId !== pointerId) return;
+        queueResize(startWidth + moveEvent.clientX - startX);
       };
-      const stop = () => {
-        window.removeEventListener("pointermove", move);
-        window.removeEventListener("pointerup", stop);
+      const stop = (stopEvent) => {
+        if (!dragging || stopEvent.pointerId !== pointerId) return;
+        dragging = false;
+        handle.removeEventListener("pointermove", move);
+        handle.removeEventListener("pointerup", stop);
+        handle.removeEventListener("pointercancel", stop);
+        handle.removeEventListener("lostpointercapture", stop);
+        if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
         if (frame) cancelAnimationFrame(frame);
-        resize();
+        document.documentElement.style.cursor = previousCursor;
+        document.documentElement.style.userSelect = previousUserSelect;
+        queueResize(startWidth + stopEvent.clientX - startX, true);
       };
-      window.addEventListener("pointermove", move);
-      window.addEventListener("pointerup", stop, { once: true });
-    }, true);
+      handle.addEventListener("pointermove", move);
+      handle.addEventListener("pointerup", stop);
+      handle.addEventListener("pointercancel", stop);
+      handle.addEventListener("lostpointercapture", stop);
+    });
     document.body.appendChild(handle);
   };
   if (document.readyState === "loading") {
