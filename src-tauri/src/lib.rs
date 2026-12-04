@@ -17,6 +17,10 @@ const GEMINI_PANEL_WIDTH: f64 = 360.0;
 const GEMINI_PANEL_MIN_WIDTH: f64 = 260.0;
 const GEMINI_PANEL_LABEL: &str = "gemini-panel";
 const GEMINI_RESIZER_LABEL: &str = "gemini-resizer";
+const GEMINI_CONTROLS_LABEL: &str = "gemini-controls";
+const GEMINI_RESIZER_WIDTH: f64 = 14.0;
+const GEMINI_CONTROLS_WIDTH: f64 = 82.0;
+const GEMINI_CONTROLS_HEIGHT: f64 = 88.0;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -446,66 +450,124 @@ fn sync_gemini_resizer_webview(
     open: bool,
 ) -> Result<(), String> {
     let (window_width, window_height) = logical_window_dimensions(window)?;
-    let Some(resizer) = app.get_webview(GEMINI_RESIZER_LABEL) else {
+    if open {
+        let panel_width = current_gemini_panel_width(state, window_width);
+        let toolbar_height = toolbar_height(state);
+        let position = LogicalPosition::new(
+            (panel_width - GEMINI_RESIZER_WIDTH).max(0.0),
+            toolbar_height,
+        );
+        let size = LogicalSize::new(
+            GEMINI_RESIZER_WIDTH,
+            (window_height - toolbar_height).max(1.0),
+        );
+        let initialization_script =
+            format!("window.__DROOTHE_GEMINI_PANEL_WIDTH__ = {panel_width};");
+        if let Some(resizer) = app.get_webview(GEMINI_RESIZER_LABEL) {
+            resizer
+                .set_position(position)
+                .and_then(|_| resizer.set_size(size))
+                .and_then(|_| resizer.show())
+                .and_then(|_| resizer.eval(&initialization_script))
+                .map_err(|error| {
+                    format!("Gemini resize handle bounds could not be updated: {error}")
+                })?;
+        } else {
+            window
+                .add_child(
+                    WebviewBuilder::new(
+                        GEMINI_RESIZER_LABEL,
+                        WebviewUrl::App("gemini-resizer.html".into()),
+                    )
+                    .transparent(true)
+                    .initialization_script(&initialization_script),
+                    position,
+                    size,
+                )
+                .map_err(|error| format!("Gemini resize handle could not be created: {error}"))?;
+        }
+    } else if let Some(resizer) = app.get_webview(GEMINI_RESIZER_LABEL) {
+        resizer
+            .hide()
+            .map_err(|error| format!("Gemini resize handle could not be hidden: {error}"))?;
+    }
+
+    sync_gemini_controls_webview(app, window, state, open)
+}
+
+fn sync_gemini_controls_webview(
+    app: &AppHandle,
+    window: &Window,
+    state: &BrowserState,
+    open: bool,
+) -> Result<(), String> {
+    let Some(controls) = app.get_webview(GEMINI_CONTROLS_LABEL) else {
         if !open {
             return Ok(());
         }
 
+        let (window_width, _) = logical_window_dimensions(window)?;
         let panel_width = current_gemini_panel_width(state, window_width);
         let toolbar_height = toolbar_height(state);
-        let position = LogicalPosition::new(0.0, toolbar_height);
-        let size = LogicalSize::new(panel_width, (window_height - toolbar_height).max(1.0));
+        let position = LogicalPosition::new(
+            (panel_width - GEMINI_CONTROLS_WIDTH - GEMINI_RESIZER_WIDTH).max(0.0),
+            toolbar_height + 54.0,
+        );
+        let size = LogicalSize::new(GEMINI_CONTROLS_WIDTH, GEMINI_CONTROLS_HEIGHT);
         let live_tracking = *state
             .gemini_live_tracking
             .lock()
             .map_err(|_| "Gemini live tracking state is unavailable.".to_string())?;
-        let initialization_script = format!(
-            "window.__DROOTHE_GEMINI_PANEL_WIDTH__ = {panel_width}; window.__DROOTHE_LIVE_TRACKING_ENABLED__ = {live_tracking};"
-        );
+        let initialization_script =
+            format!("window.__DROOTHE_LIVE_TRACKING_ENABLED__ = {live_tracking};");
         window
             .add_child(
                 WebviewBuilder::new(
-                    GEMINI_RESIZER_LABEL,
-                    WebviewUrl::App("gemini-resizer.html".into()),
+                    GEMINI_CONTROLS_LABEL,
+                    WebviewUrl::App("gemini-controls.html".into()),
                 )
                 .transparent(true)
                 .initialization_script(&initialization_script),
                 position,
                 size,
             )
-            .map_err(|error| format!("Gemini resize handle could not be created: {error}"))?;
+            .map_err(|error| format!("Gemini controls could not be created: {error}"))?;
         return Ok(());
     };
 
     if !open {
-        return resizer
+        return controls
             .hide()
-            .map_err(|error| format!("Gemini resize handle could not be hidden: {error}"));
+            .map_err(|error| format!("Gemini controls could not be hidden: {error}"));
     }
 
+    let (window_width, _) = logical_window_dimensions(window)?;
     let panel_width = current_gemini_panel_width(state, window_width);
     let toolbar_height = toolbar_height(state);
-    let position = LogicalPosition::new(0.0, toolbar_height);
-    let size = LogicalSize::new(panel_width, (window_height - toolbar_height).max(1.0));
+    let size = LogicalSize::new(GEMINI_CONTROLS_WIDTH, GEMINI_CONTROLS_HEIGHT);
     let live_tracking = *state
         .gemini_live_tracking
         .lock()
         .map_err(|_| "Gemini live tracking state is unavailable.".to_string())?;
-    resizer
+    let position = LogicalPosition::new(
+        (panel_width - GEMINI_CONTROLS_WIDTH - GEMINI_RESIZER_WIDTH).max(0.0),
+        toolbar_height + 54.0,
+    );
+    controls
         .set_position(position)
-        .and_then(|_| resizer.set_size(size))
-        .and_then(|_| resizer.show())
+        .and_then(|_| controls.set_size(size))
+        .and_then(|_| controls.show())
         .and_then(|_| {
-            resizer.eval(format!(
-                "window.__DROOTHE_GEMINI_PANEL_WIDTH__ = {panel_width}; window.__DROOTHE_SET_TRACKING_UI__?.({live_tracking});"
+            controls.eval(format!(
+                "window.__DROOTHE_SET_TRACKING_UI__?.({live_tracking});"
             ))
         })
-        .map_err(|error| format!("Gemini resize handle bounds could not be updated: {error}"))
+        .map_err(|error| format!("Gemini controls bounds could not be updated: {error}"))
 }
 
 fn set_gemini_tracking_ui(app: &AppHandle, enabled: bool) -> Result<(), String> {
-    if let Some(resizer) = app.get_webview(GEMINI_RESIZER_LABEL) {
-        resizer
+    if let Some(controls) = app.get_webview(GEMINI_CONTROLS_LABEL) {
+        controls
             .eval(format!("window.__DROOTHE_SET_TRACKING_UI__?.({enabled});"))
             .map_err(|error| format!("Gemini tracking control could not be updated: {error}"))?;
     }
@@ -520,8 +582,8 @@ fn set_gemini_share_status(app: &AppHandle, message: &str) {
             return;
         }
     };
-    if let Some(resizer) = app.get_webview(GEMINI_RESIZER_LABEL) {
-        if let Err(error) = resizer.eval(format!("window.__DROOTHE_SET_STATUS__?.({payload});")) {
+    if let Some(controls) = app.get_webview(GEMINI_CONTROLS_LABEL) {
+        if let Err(error) = controls.eval(format!("window.__DROOTHE_SET_STATUS__?.({payload});")) {
             eprintln!("Gemini share status could not be shown: {error}");
         }
     }
