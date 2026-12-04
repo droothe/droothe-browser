@@ -136,7 +136,7 @@ function App() {
       .includes(tabSearch.toLocaleLowerCase()),
   );
   const isRightPanelOpen = isBookmarksOpen;
-  const geminiPanelOpen = isGeminiPanelOpen && !isVaultOpen && !isImportOpen;
+  const geminiPanelOpen = isGeminiPanelOpen && !isImportOpen;
 
   const handleError = useCallback((message: string) => setError(message), []);
 
@@ -1140,7 +1140,7 @@ function App() {
             innerSize.height / scaleFactor - toolbarHeight,
           );
           const rightPanelOpen =
-            isRightPanelOpen && !isVaultOpen && !isImportOpen;
+            isRightPanelOpen && !isImportOpen;
           const leftOffset = geminiPanelOpen ? geminiPanelWidth : 0;
           const rightOffset =
             (isScratchpadOpen ? SCRATCHPAD_WIDTH : 0) +
@@ -1189,7 +1189,6 @@ function App() {
     isRightPanelOpen,
     geminiPanelOpen,
     geminiPanelWidth,
-    isVaultOpen,
     isImportOpen,
     isBookmarksBarVisible,
   ]);
@@ -1426,7 +1425,7 @@ function App() {
               width: `max(0px, calc(100% - ${
                 (isScratchpadOpen ? SCRATCHPAD_WIDTH : 0) +
                 (geminiPanelOpen ? geminiPanelWidth : 0) +
-                (isRightPanelOpen && !isVaultOpen && !isImportOpen
+                (isRightPanelOpen && !isImportOpen
                   ? DEFAULT_GEMINI_PANEL_WIDTH
                   : 0)
               }px))`,
@@ -1470,7 +1469,7 @@ function App() {
         <ScratchpadDrawer
           open={isScratchpadOpen}
           rightOffset={
-            isRightPanelOpen && !isVaultOpen && !isImportOpen
+            isRightPanelOpen && !isImportOpen
               ? DEFAULT_GEMINI_PANEL_WIDTH
               : 0
           }
