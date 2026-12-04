@@ -1,6 +1,6 @@
 [package]
 name = "droothe-browser"
-version = "0.1.0"
+version = "1.0.0"
 description = "Droothe Browser desktop application"
 authors = ["Droothe"]
 edition = "2021"
