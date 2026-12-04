@@ -389,6 +389,19 @@ fn sync_gemini_panel_webview(
     let size = LogicalSize::new(panel_width, (window_height - toolbar_height).max(1.0));
 
     if let Some(webview) = app.get_webview(GEMINI_PANEL_LABEL) {
+        if open
+            && webview
+                .url()
+                .map_err(|error| format!("Gemini side panel URL could not be read: {error}"))?
+                .as_str()
+                == "about:blank"
+        {
+            let url = Url::parse("https://gemini.google.com/")
+                .map_err(|error| format!("Invalid Gemini URL: {error}"))?;
+            webview
+                .navigate(url)
+                .map_err(|error| format!("Gemini side panel navigation failed: {error}"))?;
+        }
         update_gemini_panel_bounds(app, state, open, window_width, window_height)?;
         sync_gemini_resizer_webview(app, window, state, open)?;
         if focus {
@@ -673,12 +686,39 @@ fn gemini_sharing_initialization_script() -> &'static str {
       }
       return null;
     };
-    const findEditor = (target) => {
+    const findAllDeep = (selector, root = document, matches = []) => {
+      matches.push(...(root.querySelectorAll?.(selector) || []));
+      for (const element of root.querySelectorAll?.("*") || []) {
+        if (element.shadowRoot) findAllDeep(selector, element.shadowRoot, matches);
+      }
+      return matches;
+    };
+    const editorText = (editor) => String(
+      ("value" in editor ? editor.value : editor.innerText || editor.textContent) || ""
+    );
+    const findEditor = (target, event) => {
+      const selector = '[contenteditable="true"],textarea,[role="textbox"]';
+      for (const element of event?.composedPath?.() || []) {
+        if (element instanceof Element && element.matches(selector)) return element;
+      }
       if (target instanceof Element) {
-        const closest = target.closest('[contenteditable="true"],textarea,[role="textbox"]');
+        const closest = target.closest(selector);
         if (closest) return closest;
       }
-      return findDeep('rich-textarea [contenteditable="true"],[contenteditable="true"][role="textbox"],[contenteditable="true"],textarea,[role="textbox"]');
+      let active = document.activeElement;
+      while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+      if (active instanceof Element) {
+        const closest = active.closest(selector);
+        if (closest) return closest;
+        if (active.matches(selector)) return active;
+      }
+      const editors = findAllDeep(selector);
+      const visibleEditors = editors.filter((editor) =>
+        editor.isConnected && editor.getClientRects().length > 0 &&
+        !editor.closest('[hidden],[aria-hidden="true"]')
+      );
+      return visibleEditors.find((editor) => editorText(editor).trim()) ||
+        visibleEditors[0] || editors[0] || null;
     };
     const findFileInput = () => findDeep('input[type="file"]');
     const findSendButton = () => {
@@ -698,31 +738,34 @@ fn gemini_sharing_initialization_script() -> &'static str {
     const prependContext = (editor, context) => {
       const prefix = contextBlock(context);
       if (!prefix) return false;
-      const current = "value" in editor ? editor.value : editor.innerText || editor.textContent || "";
+      const current = editorText(editor);
       const clean = current.replace(/^\[Aktif Sekme Bağlamı\][\s\S]*?\n\n/, "");
+      const combined = prefix + clean;
       editor.focus();
       if ("value" in editor) {
         const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(editor), "value")?.set;
-        setter?.call(editor, prefix + clean);
+        if (!setter) return false;
+        setter.call(editor, combined);
       } else {
-        editor.innerText = clean;
         const range = document.createRange();
         range.selectNodeContents(editor);
-        range.collapse(true);
         const selection = window.getSelection();
         selection?.removeAllRanges();
         selection?.addRange(range);
-        document.execCommand("insertText", false, prefix);
+        if (!document.execCommand("insertText", false, combined)) return false;
       }
-      editor.dispatchEvent(new InputEvent("input", {bubbles:true, composed:true, inputType:"insertText", data:prefix}));
-      return true;
+      editor.dispatchEvent(new InputEvent("input", {
+        bubbles:true, composed:true, inputType:"insertText", data:combined
+      }));
+      return combined;
     };
     let bypassSend = false;
     let sending = false;
     const submitWithContext = (event, editor) => {
       if (!window.__DROOTHE_LIVE_TRACKING__ || sending) return;
       const context = window.__DROOTHE_ACTIVE_PAGE_CONTEXT__;
-      if (!context || !prependContext(editor, context)) {
+      const expectedPrompt = context && prependContext(editor, context);
+      if (!expectedPrompt) {
         event.preventDefault();
         event.stopImmediatePropagation();
         setStatus("Etkin sekme bağlamı alınamadı.");
@@ -731,7 +774,13 @@ fn gemini_sharing_initialization_script() -> &'static str {
       event.preventDefault();
       event.stopImmediatePropagation();
       sending = true;
-      setTimeout(() => {
+      const send = () => {
+        const normalize = (text) => String(text || "").replace(/\s+/g, " ").trim();
+        if (normalize(editorText(editor)) !== normalize(expectedPrompt)) {
+          setStatus("Bağlam ve mesaj editöre aktarılamadı; gönderim iptal edildi.");
+          sending = false;
+          return;
+        }
         const button = findSendButton();
         if (button) {
           bypassSend = true;
@@ -743,11 +792,12 @@ fn gemini_sharing_initialization_script() -> &'static str {
           }));
           sending = false;
         }
-      }, 0);
+      };
+      requestAnimationFrame(() => requestAnimationFrame(send));
     };
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" || event.shiftKey || !window.__DROOTHE_LIVE_TRACKING__) return;
-      const editor = findEditor(event.target);
+      const editor = findEditor(event.target, event);
       if (editor) submitWithContext(event, editor);
     }, true);
     document.addEventListener("click", (event) => {
@@ -760,7 +810,7 @@ fn gemini_sharing_initialization_script() -> &'static str {
         .filter(Boolean).join(" ");
       const send = /send|submit|gönder/i.test(label) || button.querySelector('[data-mat-icon-name="send"],[data-icon="send"]');
       if (!send) return;
-      const editor = findEditor(null);
+      const editor = findEditor(null, event);
       if (editor) submitWithContext(event, editor);
     }, true);
     const savedTracking = sessionStorage.getItem("__DROOTHE_LIVE_TRACKING_ENABLED__") === "true";
