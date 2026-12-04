@@ -22,12 +22,19 @@ export const registerOrLoginVault = mutation({
 
     if (existing) {
       if (existing.authHash !== args.authHash) throw new Error("Master şifre yanlış.");
-      return existing;
+      return {
+        username: existing.username,
+        authHash: existing.authHash,
+        salt: existing.salt,
+        iv: existing.iv,
+        encryptedBlob: existing.encryptedBlob,
+        updatedAt: existing.updatedAt,
+      };
     }
 
     if (!args.salt) throw new Error("Yeni kasa için salt gerekli.");
     const now = Date.now();
-    const id = await ctx.db.insert("vaults", {
+    await ctx.db.insert("vaults", {
       username,
       authHash: args.authHash,
       salt: args.salt,
@@ -35,7 +42,14 @@ export const registerOrLoginVault = mutation({
       encryptedBlob: "",
       updatedAt: now,
     });
-    return (await ctx.db.get(id))!;
+    return {
+      username,
+      authHash: args.authHash,
+      salt: args.salt,
+      iv: "",
+      encryptedBlob: "",
+      updatedAt: now,
+    };
   },
 });
 
