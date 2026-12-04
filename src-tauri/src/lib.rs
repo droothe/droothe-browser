@@ -11,6 +11,7 @@ use tauri::{
 use url::Url;
 
 const TOOLBAR_HEIGHT: f64 = 84.0;
+const BOOKMARKS_BAR_HEIGHT: f64 = 28.0;
 const SCRATCHPAD_WIDTH: f64 = 360.0;
 const GEMINI_PANEL_WIDTH: f64 = 360.0;
 const GEMINI_PANEL_MIN_WIDTH: f64 = 260.0;
@@ -33,10 +34,12 @@ pub(crate) struct SerializableCookie {
 struct BrowserState {
     active_tab: Mutex<Option<String>>,
     internal_tab: Mutex<Option<String>>,
+    private_mode: Mutex<bool>,
     scratchpad_open: Mutex<bool>,
     gemini_panel_open: Mutex<bool>,
     gemini_panel_width: Mutex<f64>,
     right_panel_open: Mutex<bool>,
+    bookmarks_bar_open: Mutex<bool>,
     devtools_open: Mutex<bool>,
 }
 
@@ -59,6 +62,13 @@ struct TabNavigation {
 struct BrowserShortcutEvent {
     tab_id: String,
     shortcut: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserLinkEvent {
+    url: String,
+    mode: String,
 }
 
 fn tab_label(tab_id: &str) -> Result<String, String> {
@@ -93,7 +103,15 @@ fn is_internal_url(value: &str) -> bool {
             .trim_end_matches('/')
             .to_ascii_lowercase()
             .as_str(),
-        "droothe://newtab" | "droothe://settings" | "droothe://downloads" | "droothe://history"
+        "droothe://newtab"
+            | "droothe://settings"
+            | "droothe://downloads"
+            | "droothe://history"
+            | "droothe://bookmarks"
+            | "droothe://help"
+            | "droothe://task-manager"
+            | "droothe://profile"
+            | "droothe://file"
     )
 }
 
@@ -107,6 +125,20 @@ fn logical_window_dimensions(window: &Window) -> Result<(f64, f64), String> {
     let width = f64::from(physical_size.width) / scale_factor;
     let height = f64::from(physical_size.height) / scale_factor;
     Ok((width, height))
+}
+
+fn toolbar_height(state: &BrowserState) -> f64 {
+    let bookmarks_bar_open = state
+        .bookmarks_bar_open
+        .lock()
+        .map(|open| *open)
+        .unwrap_or(false);
+    TOOLBAR_HEIGHT
+        + if bookmarks_bar_open {
+            BOOKMARKS_BAR_HEIGHT
+        } else {
+            0.0
+        }
 }
 
 fn clamped_gemini_panel_width(width: f64, window_width: f64) -> f64 {
@@ -211,7 +243,7 @@ fn child_webview_dimensions(
         0.0
     };
     let width = (window_width - x - scratchpad_offset - right_panel_offset).max(200.0);
-    let height = (window_height - TOOLBAR_HEIGHT).max(1.0);
+    let height = (window_height - toolbar_height(state)).max(1.0);
     Ok((x, width, height))
 }
 
@@ -233,7 +265,7 @@ fn shell_webview_height(state: &BrowserState, window: &Window) -> Result<f64, St
         if scratchpad_open || gemini_panel_open || right_panel_open {
             window_height
         } else {
-            TOOLBAR_HEIGHT
+            toolbar_height(state)
         },
     )
 }
@@ -244,6 +276,7 @@ fn sync_main_webview_geometry(
     scratchpad_open: bool,
     gemini_panel_open: bool,
     right_panel_open: bool,
+    toolbar_height: f64,
     window_width: f64,
     window_height: f64,
 ) -> Result<(), String> {
@@ -253,7 +286,7 @@ fn sync_main_webview_geometry(
     let main_height = if is_internal || scratchpad_open || gemini_panel_open || right_panel_open {
         window_height
     } else {
-        TOOLBAR_HEIGHT
+        toolbar_height
     };
 
     main_webview
@@ -272,8 +305,9 @@ fn sync_gemini_panel_webview(
 ) -> Result<(), String> {
     let (window_width, window_height) = logical_window_dimensions(window)?;
     let panel_width = current_gemini_panel_width(state, window_width);
-    let position = LogicalPosition::new(0.0, TOOLBAR_HEIGHT);
-    let size = LogicalSize::new(panel_width, (window_height - TOOLBAR_HEIGHT).max(1.0));
+    let toolbar_height = toolbar_height(state);
+    let position = LogicalPosition::new(0.0, toolbar_height);
+    let size = LogicalSize::new(panel_width, (window_height - toolbar_height).max(1.0));
 
     if let Some(webview) = app.get_webview(GEMINI_PANEL_LABEL) {
         update_gemini_panel_bounds(app, state, open, window_width, window_height)?;
@@ -348,10 +382,14 @@ fn sync_gemini_panel_webview(
     install();
   }
 })();"#;
-    // Keep Tauri's default WebView2 profile so Gemini shares cookies with browser tabs.
+    let private_mode = *state
+        .private_mode
+        .lock()
+        .map_err(|_| "Private browsing state is unavailable.".to_string())?;
     window
         .add_child(
             WebviewBuilder::new(GEMINI_PANEL_LABEL, WebviewUrl::External(url))
+                .incognito(private_mode)
                 .initialization_script(shortcut_script)
                 .initialization_script(resize_script),
             position,
@@ -386,11 +424,11 @@ fn update_gemini_panel_bounds(
 
     let panel_width = current_gemini_panel_width(state, window_width);
     webview
-        .set_position(LogicalPosition::new(0.0, TOOLBAR_HEIGHT))
+        .set_position(LogicalPosition::new(0.0, toolbar_height(state)))
         .and_then(|_| {
             webview.set_size(LogicalSize::new(
                 panel_width,
-                (window_height - TOOLBAR_HEIGHT).max(1.0),
+                (window_height - toolbar_height(state)).max(1.0),
             ))
         })
         .and_then(|_| webview.show())
@@ -438,6 +476,10 @@ fn create_tab_webview(
 ) -> Result<(), String> {
     let label = tab_label(tab_id)?;
     let (x, width, height) = child_webview_dimensions(state, window)?;
+    let private_mode = *state
+        .private_mode
+        .lock()
+        .map_err(|_| "Private browsing state is unavailable.".to_string())?;
     let app_handle = app.clone();
     let load_tab_id = tab_id.to_string();
     let title_app_handle = app.clone();
@@ -447,6 +489,37 @@ fn create_tab_webview(
     let navigation_tab_id = tab_id.to_string();
     let shortcut_script = r#"(() => {
   const tabId = "__TAB_ID__";
+  let menuSequence = "";
+  document.addEventListener("click", (event) => {
+    const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
+    if (!anchor) return;
+    const url = anchor.href;
+    let mode;
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) mode = "download";
+    else if (event.shiftKey && event.ctrlKey) mode = "foreground";
+    else if (event.shiftKey && !event.ctrlKey && !event.metaKey) mode = "window";
+    else if (event.ctrlKey || event.metaKey) mode = event.shiftKey ? "foreground" : "background";
+    if (!mode) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (typeof invoke === "function") {
+      void invoke("dispatch_browser_link", { tabId, url, mode })
+        .catch((error) => console.error("Browser link action failed:", error));
+    }
+  }, true);
+  document.addEventListener("auxclick", (event) => {
+    if (event.button !== 1) return;
+    const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
+    if (!anchor) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (typeof invoke === "function") {
+      void invoke("dispatch_browser_link", { tabId, url: anchor.href, mode: "background" })
+        .catch((error) => console.error("Browser middle-click failed:", error));
+    }
+  }, true);
   document.addEventListener("keydown", (event) => {
     const key = event.key.toLowerCase();
     const modifier = event.ctrlKey || event.metaKey;
@@ -454,10 +527,23 @@ fn create_tab_webview(
     const isTypingTarget = target instanceof Element
       && target.closest('input, textarea, select, [contenteditable="true"]') !== null;
     let shortcut;
-    if (modifier && event.shiftKey && key === "t") shortcut = "restore-tab";
-    else if (event.altKey && !modifier && !event.shiftKey && key === "g") shortcut = "toggle-gemini-panel";
+    if (menuSequence === "file" && key === "x") { shortcut = "close-window"; menuSequence = ""; }
+    else if (menuSequence === "window" && key === "n") { shortcut = "minimize-window"; menuSequence = ""; }
+    else if (menuSequence === "window" && key === "x") { shortcut = "maximize-window"; menuSequence = ""; }
+    else if (modifier && event.shiftKey && key === "t") shortcut = "restore-tab";
+    else if (modifier && event.shiftKey && key === "n") shortcut = "new-private-window";
+    else if (modifier && event.shiftKey && key === "a") shortcut = "tab-search";
+    else if (modifier && event.shiftKey && key === "b") shortcut = "bookmarks-bar";
+    else if (modifier && event.shiftKey && key === "o") shortcut = "bookmarks-manager";
+    else if (modifier && event.shiftKey && key === "w") shortcut = "close-window";
+    else if (modifier && event.shiftKey && key === "m") shortcut = "guest-window";
+    else if (modifier && event.shiftKey && key === "h") shortcut = "select-tabs";
+    else if (modifier && event.shiftKey && key === "delete") shortcut = "clear-data";
+    else if (modifier && event.shiftKey && key === "pageup") shortcut = "move-tab-left";
+    else if (modifier && event.shiftKey && key === "pagedown") shortcut = "move-tab-right";
+    else if (modifier && event.shiftKey && (key === "i" || key === "j")) shortcut = "devtools";
     else if (modifier && event.shiftKey && key === "r") shortcut = "hard-reload";
-    else if (modifier && event.shiftKey && key === "i") shortcut = "devtools";
+    else if (event.altKey && !modifier && !event.shiftKey && key === "g") shortcut = "toggle-gemini-panel";
     else if (modifier && !event.shiftKey && key === "t") shortcut = "new-tab";
     else if (modifier && !event.shiftKey && (key === "w" || key === "f4")) shortcut = "close-tab";
     else if (modifier && !event.shiftKey && key === "n") shortcut = "new-window";
@@ -465,22 +551,44 @@ fn create_tab_webview(
     else if (modifier && !event.shiftKey && key === "j") shortcut = "downloads";
     else if (modifier && !event.shiftKey && key === "d") shortcut = "bookmark";
     else if (modifier && !event.shiftKey && key === "f") shortcut = "find";
+    else if (modifier && !event.shiftKey && (key === "k" || key === "e" || key === "l")) shortcut = "focus-address";
+    else if (modifier && !event.shiftKey && key === "p") shortcut = "print";
+    else if (modifier && !event.shiftKey && key === "s") shortcut = "save-page";
+    else if (modifier && !event.shiftKey && key === "o") shortcut = "open-file";
+    else if (modifier && !event.shiftKey && key === "u") shortcut = "view-source";
+    else if (modifier && key === "g") shortcut = event.shiftKey ? "find-previous" : "find-next";
     else if (modifier && (key === "+" || key === "=")) shortcut = "zoom-in";
     else if (modifier && !event.shiftKey && key === "-") shortcut = "zoom-out";
     else if (modifier && !event.shiftKey && key === "0") shortcut = "zoom-reset";
     else if (event.key === "F12") shortcut = "devtools";
     else if (event.key === "F11") shortcut = "fullscreen";
+    else if (event.key === "F1") shortcut = "help";
+    else if (event.key === "F7") shortcut = "toggle-caret-browsing";
+    else if (event.key === "F3") shortcut = event.shiftKey ? "find-previous" : "find-next";
+    else if (event.key === "F10") shortcut = "focus-last-toolbar";
+    else if (event.shiftKey && event.altKey && key === "t") shortcut = "focus-first-toolbar";
+    else if (event.shiftKey && event.altKey && key === "a") shortcut = "focus-inactive-dialog";
+    else if (event.shiftKey && event.altKey && key === "n") shortcut = "split-view";
+    else if (event.shiftKey && key === "escape") shortcut = "task-manager";
+    else if (event.ctrlKey && event.key === "F6") shortcut = "focus-web-content";
     else if (event.key === "F5" && !modifier) shortcut = "reload";
     else if (modifier && !event.shiftKey && key === "r") shortcut = "reload";
     else if (event.key === "F6" && !modifier) shortcut = "focus-address";
     else if (modifier && !event.shiftKey && key === "l") shortcut = "focus-address";
     else if (event.altKey && !modifier && !event.shiftKey && key === "d") shortcut = "focus-address";
     else if (event.key === '"' && !isTypingTarget) shortcut = "toggle-scratchpad";
-    else if (modifier && (key === "tab" || key === "pagedown")) shortcut = event.shiftKey && key === "tab" ? "previous-tab" : "next-tab";
-    else if (modifier && key === "pageup") shortcut = "previous-tab";
+    else if (modifier && key === "tab") shortcut = event.shiftKey ? "previous-tab" : "next-tab";
+    else if (modifier && !event.shiftKey && key === "pagedown") shortcut = "next-tab";
+    else if (modifier && !event.shiftKey && key === "pageup") shortcut = "previous-tab";
     else if (modifier && !event.shiftKey && /^[1-9]$/.test(event.key)) shortcut = `tab-${event.key}`;
     else if (event.altKey && !modifier && key === "arrowleft") shortcut = "back";
     else if (event.altKey && !modifier && key === "arrowright") shortcut = "forward";
+    else if (event.altKey && !modifier && !event.shiftKey && key === "home") shortcut = "home";
+    else if (event.altKey && !modifier && !event.shiftKey && key === "f4") shortcut = "close-window";
+    else if (event.altKey && !modifier && !event.shiftKey && (key === "f" || key === "e")) { shortcut = "open-menu"; menuSequence = "file"; }
+    else if (event.altKey && !modifier && !event.shiftKey && key === "enter") shortcut = "open-address-new-tab";
+    else if (modifier && !event.shiftKey && key === "enter") shortcut = "complete-domain";
+    else if (event.altKey && !modifier && !event.shiftKey && key === " ") { shortcut = "open-window-menu"; menuSequence = "window"; }
     else if (!modifier && !event.altKey && key === "backspace" && !isTypingTarget) shortcut = "back";
     else if (event.key === "Escape") shortcut = "escape";
     if (!shortcut) return;
@@ -498,6 +606,7 @@ fn create_tab_webview(
     window
         .add_child(
             WebviewBuilder::new(label, WebviewUrl::External(url))
+                .incognito(private_mode)
                 .initialization_script(&shortcut_script)
                 .initialization_script(&shields_initialization_script(tab_id))
                 .on_download(move |_, event| match event {
@@ -585,7 +694,7 @@ fn create_tab_webview(
                     let loading = matches!(payload.event(), PageLoadEvent::Started);
                     let _ = app_handle.emit("tab-load-state", format!("{load_tab_id}|{loading}"));
                 }),
-            LogicalPosition::new(x, TOOLBAR_HEIGHT),
+            LogicalPosition::new(x, toolbar_height(state)),
             LogicalSize::new(width, height),
         )
         .map_err(|error| format!("Sekme webview'ı oluşturulamadı: {error}"))?;
@@ -1231,7 +1340,12 @@ fn dispatch_browser_shortcut(
         shortcut.as_str(),
         "new-tab"
             | "new-window"
+            | "new-private-window"
+            | "guest-window"
             | "close-tab"
+            | "close-window"
+            | "minimize-window"
+            | "maximize-window"
             | "restore-tab"
             | "reload"
             | "hard-reload"
@@ -1240,6 +1354,32 @@ fn dispatch_browser_shortcut(
             | "downloads"
             | "bookmark"
             | "find"
+            | "find-next"
+            | "find-previous"
+            | "print"
+            | "save-page"
+            | "toggle-caret-browsing"
+            | "bookmarks-bar"
+            | "bookmarks-manager"
+            | "tab-search"
+            | "open-file"
+            | "open-address-new-tab"
+            | "view-source"
+            | "open-window-menu"
+            | "complete-domain"
+            | "select-tabs"
+            | "move-tab-left"
+            | "move-tab-right"
+            | "clear-data"
+            | "home"
+            | "open-menu"
+            | "task-manager"
+            | "help"
+            | "split-view"
+            | "focus-first-toolbar"
+            | "focus-last-toolbar"
+            | "focus-inactive-dialog"
+            | "focus-web-content"
             | "escape"
             | "back"
             | "forward"
@@ -1296,6 +1436,40 @@ fn dispatch_browser_shortcut(
     .map_err(|error| format!("Tarayıcı kısayolu gönderilemedi: {error}"))
 }
 
+#[tauri::command]
+fn dispatch_browser_link(
+    app: AppHandle,
+    state: State<'_, BrowserState>,
+    tab_id: String,
+    url: String,
+    mode: String,
+) -> Result<(), String> {
+    tab_label(&tab_id)?;
+    let active_tab = state
+        .active_tab
+        .lock()
+        .map_err(|_| "Sekme durumu kullanılamıyor.".to_string())?
+        .clone();
+    if active_tab.as_deref() != Some(tab_id.as_str()) {
+        return Ok(());
+    }
+    let parsed = parse_web_url(&url)?;
+    if !matches!(
+        mode.as_str(),
+        "background" | "foreground" | "window" | "download"
+    ) {
+        return Err("Geçersiz bağlantı açma modu.".into());
+    }
+    app.emit(
+        "browser-link",
+        BrowserLinkEvent {
+            url: parsed.to_string(),
+            mode,
+        },
+    )
+    .map_err(|error| format!("Bağlantı açma isteği gönderilemedi: {error}"))
+}
+
 fn is_internal_active(state: &BrowserState, tab_id: &str) -> Result<bool, String> {
     Ok(state
         .internal_tab
@@ -1328,6 +1502,27 @@ fn active_webview_for_tab(
 }
 
 #[tauri::command]
+fn focus_active_webview(app: AppHandle, state: State<'_, BrowserState>) -> Result<(), String> {
+    let active_tab = state
+        .active_tab
+        .lock()
+        .map_err(|_| "Active tab state is unavailable.".to_string())?
+        .clone();
+    let Some(active_tab) = active_tab else {
+        return Ok(());
+    };
+    let label = if is_internal_active(&state, &active_tab)? {
+        "main".to_string()
+    } else {
+        tab_label(&active_tab)?
+    };
+    app.get_webview(&label)
+        .ok_or_else(|| "The active page webview could not be found.".to_string())?
+        .set_focus()
+        .map_err(|error| format!("Could not focus the active page: {error}"))
+}
+
+#[tauri::command]
 fn open_find_bar(
     app: AppHandle,
     state: State<'_, BrowserState>,
@@ -1356,6 +1551,7 @@ fn open_find_bar(
   const input = shadow.querySelector("input");
   host.__drootheFindInput = input;
   const search = (backward = false) => {
+    window.__drootheFindQuery = input.value;
     if (input.value) window.find(input.value, false, backward, true, false, true, false);
   };
   input.addEventListener("input", () => search());
@@ -1438,12 +1634,34 @@ fn toggle_fullscreen(window: Window) -> Result<(), String> {
 
 #[tauri::command]
 fn new_browser_window() -> Result<(), String> {
+    spawn_browser_window(false)
+}
+
+#[tauri::command]
+fn new_private_browser_window() -> Result<(), String> {
+    spawn_browser_window(true)
+}
+
+fn spawn_browser_window(private_mode: bool) -> Result<(), String> {
     let executable = std::env::current_exe()
         .map_err(|error| format!("Could not locate the browser executable: {error}"))?;
-    std::process::Command::new(executable)
+    let mut command = std::process::Command::new(executable);
+    if private_mode {
+        command.arg("--incognito");
+    }
+    command
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("Could not open a new browser window: {error}"))
+}
+
+#[tauri::command]
+fn is_private_mode(state: State<'_, BrowserState>) -> Result<bool, String> {
+    state
+        .private_mode
+        .lock()
+        .map(|private_mode| *private_mode)
+        .map_err(|_| "Private browsing state is unavailable.".into())
 }
 
 #[tauri::command]
@@ -1528,6 +1746,7 @@ fn show_internal_tab(
         scratchpad_open,
         gemini_panel_open,
         right_panel_open,
+        toolbar_height(state),
         width,
         height,
     )?;
@@ -1575,7 +1794,8 @@ fn update_webview_bounds(
     let child_width =
         (window_width - left_offset - scratchpad_offset - right_panel_offset).max(200.0);
     let window_height = f64::from(physical_size.height) / scale_factor;
-    let height = (window_height - TOOLBAR_HEIGHT).max(1.0);
+    let toolbar_height = toolbar_height(state);
+    let height = (window_height - toolbar_height).max(1.0);
 
     let _ = sync_main_webview_geometry(
         app,
@@ -1583,6 +1803,7 @@ fn update_webview_bounds(
         scratchpad_open,
         gemini_panel_open,
         right_panel_open,
+        toolbar_height,
         window_width,
         window_height,
     );
@@ -1598,7 +1819,7 @@ fn update_webview_bounds(
             if let Ok(label) = tab_label(&tab_id) {
                 if let Some(webview) = app.get_webview(&label) {
                     let _ = webview
-                        .set_position(LogicalPosition::new(left_offset, TOOLBAR_HEIGHT))
+                        .set_position(LogicalPosition::new(left_offset, toolbar_height))
                         .and_then(|_| webview.set_size(LogicalSize::new(child_width, height)));
                 }
             }
@@ -1626,6 +1847,78 @@ fn history_tab(
             r#"fetch(location.href, {cache:"reload", credentials:"include"}).finally(() => location.reload());"#
         }
         "stop" => "window.stop()",
+        "print" => "window.print()",
+        "savePage" => r#"(() => {
+  const blob = new Blob([document.documentElement.outerHTML], {type:"text/html;charset=utf-8"});
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = (document.title || location.hostname || "page").replace(/[\\/:*?"<>|]+/g, "_") + ".html";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+})();"#,
+        "findNext" => "if (window.__drootheFindQuery) window.find(window.__drootheFindQuery, false, false, true, false, true, false);",
+        "findPrevious" => "if (window.__drootheFindQuery) window.find(window.__drootheFindQuery, false, true, true, false, true, false);",
+        "toggleCaretBrowsing" => r#"(() => {
+  const enabled = document.documentElement.dataset.drootheCaretBrowsing !== "true";
+  document.documentElement.dataset.drootheCaretBrowsing = String(enabled);
+  const noticeId = "__droothe_caret_notice";
+  let notice = document.getElementById(noticeId);
+  if (!notice) {
+    notice = document.createElement("div");
+    notice.id = noticeId;
+    notice.style.cssText = "position:fixed;left:16px;bottom:16px;z-index:2147483647;padding:8px 12px;border-radius:8px;background:#18202c;color:#fff;font:12px system-ui;box-shadow:0 4px 18px #0008";
+    document.documentElement.appendChild(notice);
+  }
+  notice.textContent = enabled ? "Caret browsing on — press F7 to turn off" : "Caret browsing off";
+  if (window.__drootheCaretHandler) {
+    document.removeEventListener("keydown", window.__drootheCaretHandler, true);
+    window.__drootheCaretHandler = null;
+  }
+  if (enabled) {
+    const handler = (event) => {
+      if (document.documentElement.dataset.drootheCaretBrowsing !== "true"
+          || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)
+          || event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]')) return;
+      const selection = window.getSelection();
+      if (!selection) return;
+      if (!selection.rangeCount) {
+        const range = document.createRange();
+        range.selectNodeContents(document.body);
+        range.collapse(true);
+        selection.addRange(range);
+      } else {
+        const direction = event.key === "ArrowLeft" || event.key === "ArrowUp" || event.key === "Home" ? "backward" : "forward";
+        const granularity = event.key === "Home" || event.key === "End" ? "line" : event.key.startsWith("Arrow") ? "character" : "line";
+        selection.modify("move", direction, granularity);
+      }
+      event.preventDefault();
+    };
+    window.__drootheCaretHandler = handler;
+    document.addEventListener("keydown", handler, true);
+  } else {
+    setTimeout(() => notice.remove(), 1500);
+  }
+})();"#,
+        "viewSource" => r#"(() => {
+  const id = "__droothe_view_source";
+  document.getElementById(id)?.remove();
+  const host = document.createElement("div");
+  host.id = id;
+  host.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:#111827;color:#e5e7eb;overflow:auto;padding:20px;font:12px/1.5 ui-monospace,monospace";
+  const close = document.createElement("button");
+  close.textContent = "Close source (Esc)";
+  close.style.cssText = "position:sticky;top:0;padding:8px 12px;margin-bottom:12px;border:0;border-radius:6px;background:#334155;color:white;cursor:pointer";
+  close.onclick = () => host.remove();
+  const source = document.createElement("pre");
+  source.style.whiteSpace = "pre-wrap";
+  source.textContent = "<!doctype html>\n" + document.documentElement.outerHTML;
+  host.append(close, source);
+  host.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") { event.preventDefault(); host.remove(); }
+  });
+  document.documentElement.appendChild(host);
+  close.focus();
+})();"#,
         "zoomIn" => r#"(() => {
   const root = document.documentElement;
   const current = Number(root.dataset.drootheZoom || "1");
@@ -1663,19 +1956,25 @@ async fn sync_active_webview_bounds(
     gemini_panel_open: bool,
     gemini_panel_width: f64,
     right_panel_open: bool,
+    bookmarks_bar_open: bool,
 ) -> Result<(), String> {
+    *state
+        .bookmarks_bar_open
+        .lock()
+        .map_err(|_| "Bookmarks bar state is unavailable.".to_string())? = bookmarks_bar_open;
+    let toolbar_height = toolbar_height(&state);
     if ![x, y, width, height, gemini_panel_width]
         .iter()
         .all(|value| value.is_finite())
         || x < 0.0
-        || y < TOOLBAR_HEIGHT - 2.0
+        || y < toolbar_height - 2.0
         || width <= 0.0
         || height <= 0.0
     {
         return Err("Webview sınırları geçersiz.".into());
     }
 
-    let safe_y = y.max(TOOLBAR_HEIGHT);
+    let safe_y = y.max(toolbar_height);
 
     *state
         .scratchpad_open
@@ -1725,6 +2024,7 @@ async fn sync_active_webview_bounds(
         scratchpad_open,
         gemini_panel_open,
         right_panel_open,
+        toolbar_height,
         window_width,
         window_height,
     )?;
@@ -1816,11 +2116,11 @@ fn resize_gemini_panel(
                     0.0
                 };
                 webview
-                    .set_position(LogicalPosition::new(width, TOOLBAR_HEIGHT))
+                    .set_position(LogicalPosition::new(width, toolbar_height(&state)))
                     .and_then(|_| {
                         webview.set_size(LogicalSize::new(
                             (window_width - width - right_offset - scratchpad_offset).max(200.0),
-                            (window_height - TOOLBAR_HEIGHT).max(1.0),
+                            (window_height - toolbar_height(&state)).max(1.0),
                         ))
                     })
                     .map_err(|error| {
@@ -1888,7 +2188,7 @@ async fn open_tab(
         .ok_or_else(|| "Sekme webview'ı bulunamadı.".to_string())?;
     let (child_x, child_width, child_height) = child_webview_dimensions(&state, &window)?;
     webview
-        .set_position(LogicalPosition::new(child_x, TOOLBAR_HEIGHT))
+        .set_position(LogicalPosition::new(child_x, toolbar_height(&state)))
         .and_then(|_| webview.set_size(LogicalSize::new(child_width, child_height)))
         .and_then(|_| webview.show())
         .map_err(|error| format!("Sekme gösterilemedi: {error}"))?;
@@ -1954,7 +2254,7 @@ async fn navigate_tab(
         }
     }
     webview
-        .set_position(LogicalPosition::new(child_x, TOOLBAR_HEIGHT))
+        .set_position(LogicalPosition::new(child_x, toolbar_height(&state)))
         .and_then(|_| webview.set_size(LogicalSize::new(child_width, child_height)))
         .and_then(|_| webview.show())
         .map_err(|error| format!("Sekme gösterilemedi: {error}"))?;
@@ -2006,11 +2306,15 @@ pub fn run() {
             sync_active_webview_bounds,
             resize_gemini_panel,
             dispatch_browser_shortcut,
+            dispatch_browser_link,
+            focus_active_webview,
             open_find_bar,
             escape_page_action,
             toggle_devtools,
             toggle_fullscreen,
             new_browser_window,
+            new_private_browser_window,
+            is_private_mode,
             open_downloads,
             win_minimize,
             win_toggle_maximize,
@@ -2029,6 +2333,16 @@ pub fn run() {
             cookie_importer::start_cookie_receiver
         ])
         .setup(|app| {
+            let private_mode = std::env::args().any(|argument| argument == "--incognito");
+            *app.state::<BrowserState>()
+                .private_mode
+                .lock()
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "Private browsing state is unavailable.",
+                    )
+                })? = private_mode;
             let window = app
                 .get_window("main")
                 .expect("main window must be configured in tauri.conf.json");
