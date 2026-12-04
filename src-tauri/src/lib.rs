@@ -309,8 +309,9 @@ fn sync_gemini_panel_webview(
     handle.id = id;
     handle.setAttribute("role", "separator");
     handle.setAttribute("aria-label", "Resize Gemini panel");
-    handle.style.cssText = "position:fixed;right:0;top:84px;bottom:0;width:10px;z-index:2147483647;cursor:col-resize;touch-action:none;background:linear-gradient(90deg,transparent 4px,#ffffff20 4px,#ffffff20 6px,transparent 6px)";
-    handle.addEventListener("pointerdown", (event) => {
+    handle.style.cssText = "position:fixed;right:0;top:0;bottom:0;width:14px;z-index:2147483647;cursor:col-resize;touch-action:none;background:linear-gradient(90deg,transparent 5px,#ffffff35 5px,#ffffff35 7px,transparent 7px)";
+    document.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || event.clientX < document.documentElement.clientWidth - 14) return;
       event.preventDefault();
       event.stopPropagation();
       handle.setPointerCapture(event.pointerId);
@@ -338,7 +339,7 @@ fn sync_gemini_panel_webview(
       };
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", stop, { once: true });
-    });
+    }, true);
     document.body.appendChild(handle);
   };
   if (document.readyState === "loading") {
